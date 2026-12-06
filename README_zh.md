@@ -1,7 +1,7 @@
 <!-- markdownlint-disable-file MD041 -->
 
 <h3 align="center"><font size="6">
-Triton-Ascend
+Triton Ascend
 </font></h3>
 
 <p align="center">
@@ -22,22 +22,22 @@ Triton-Ascend
 
 ## 🔥 最新消息
 
-- [2026.10.29]Triton-Ascend 3.6.0.post2正式版本上线
-- [2026.10.15]Triton-Ascend 3.2.2.post2及3.6.0正式版本上线
-- [2026.07.31]Triton-Ascend 3.2.2正式版本上线
-- [2026.04.30]Triton-Ascend 3.2.1正式版本上线
-- [2026.01.20]Triton-Ascend 3.2.0正式版本上线
+- [2026.10.29]Triton Ascend 3.6.0.post2正式版本上线
+- [2026.10.15]Triton Ascend 3.2.2.post2及3.6.0正式版本上线
+- [2026.07.31]Triton Ascend 3.2.2正式版本上线
+- [2026.04.30]Triton Ascend 3.2.1正式版本上线
+- [2026.01.20]Triton Ascend 3.2.0正式版本上线
 
 <div style="margin-left:1em">
 <details>
 <summary>更多最新消息</summary>
 
-- [2025.11.14]Triton-Ascend 3.2.0rc4预发布版本上线：<br>- [扩展tt.fp_to_fp接口，新增对FP8的类型转换支持](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [新增scatter_ub_to_out接口，支持从UB到GM的高效数据分散操作](https://gitcode.com/Ascend/triton-ascend/pull/864)
+- [2025.11.14]Triton Ascend 3.2.0rc4预发布版本上线：<br>- [扩展tt.fp_to_fp接口，新增对FP8的类型转换支持](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [新增scatter_ub_to_out接口，支持从UB到GM的高效数据分散操作](https://gitcode.com/Ascend/triton-ascend/pull/864)
 - [2025.09.30]完善Scan/Sort类Triton Python API，支持非连续访存，完成vLLM、SGLang开源仓中重点Triton算子适配
-- [2025.09.19]支持Triton-Ascend [nightly包](https://test.pypi.org/project/triton-ascend/#history)提取
+- [2025.09.19]支持Triton Ascend [nightly包](https://test.pypi.org/project/triton-ascend/#history)提取
 - [2025.08.15]完善Atomic类Triton Python API支持，完成FlagGems开源仓重点Triton算子适配，提供Matmul等简单算子高性能实现参考用例
 - [2025.06.30]支持85% Triton Python API，支持连续访存，覆盖基本使用场景需求
-- [2025.05.20]Triton-Ascend开源，GitCode代码仓Alive！
+- [2025.05.20]Triton Ascend开源，GitCode代码仓Alive！
 
 </details>
 </div>
@@ -46,7 +46,7 @@ Triton-Ascend
 
 ## 介绍
 
-**Triton-Ascend**是适配华为昇腾处理器的Triton优化版本，用于高效进行核函数自动调优、算子编译及部署，通过兼容Triton核心语法并针对华为昇腾NPU特性进行深度优化，能够帮助用户在华为昇腾平台上快速开发和部署高性能计算任务。
+**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，用于高效进行核函数自动调优、算子编译及部署，通过兼容Triton核心语法并针对华为昇腾NPU特性进行深度优化，能够帮助用户在华为昇腾平台上快速开发和部署高性能计算任务。
 
 ## 📖 快速安装
 
@@ -88,6 +88,8 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 ```bash
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
+
+> 注意：若已安装正式版 `triton-ascend`，pip 可能提示 `Requirement already satisfied` 并保留旧版本。请先执行 `pip uninstall -y triton-ascend triton`，或在命令中显式指定 nightly 版本。
 
 所有Nightly包可在[历史列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中查看。
 
@@ -204,16 +206,9 @@ docker build \
 - 根据该镜像启动容器，可以参考下面的命令：
 
 ```bash
-docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container --net=host --privileged \
+docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \
@@ -261,6 +256,6 @@ docker exec -u root -it triton-ascend_container /bin/bash
 
 ## 🤝 社区与贡献
 
-- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅 [贡献指南](./docs/zh/community/CONTRIBUTING_zh.md)。
+- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅 [贡献指南](./docs/zh/community/CONTRIBUTING.md)。
 
 - 请通过[Issue](https://github.com/triton-lang/triton-ascend/issues)来反馈遇到的任何Bug。

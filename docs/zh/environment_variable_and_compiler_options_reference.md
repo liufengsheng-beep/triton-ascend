@@ -43,7 +43,7 @@ TRITON_DEBUG=1 python3 run_kernel.py
 | 编译 | `TRITON_F32_DEFAULT` | 设置 `tl.dot` 的默认F32输入精度；Ascend使用 `ieee`、`hf32`，兼容输入 `tf32` 会映射为 `hf32`。 | 未设置，使用后端的 `ieee` | 支持 | 支持 |
 | 编译 | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | 允许JIT前端引用非 `constexpr` 全局变量。 | 关闭 | 支持 | 支持 |
 | 编译 | `TRITON_ENABLE_LIBDEVICE` | 在Atlas A2 products/Atlas A3 products编译路径额外链接libdevice；非空字符串均视为开启，包括 `"0"`。 | 未设置 | 支持 | — |
-| 编译 | `TRITON_ENABLE_LIBDEVICE_SIMT` | 在Ascend 950PR&950DT products上为libdevice调用选择SIMT版本；非空字符串均视为开启，包括 `"0"`。 | 未设置 | — | 支持 |
+| 缓存与调优 | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | 控制kernel在部分 `constexpr` 参数变化时自动复用：`0` 关闭复用，`1` 启用动态复用，`2` 额外启用tile复用和后台编译。 | `0` | 支持 | 支持；tile复用不适用于 `simt_only` |
 | 缓存与调优 | `TRITON_HOME` | 设置Triton缓存、dump和override目录的根位置。 | 用户主目录 | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_DIR` | 指定编译缓存目录。 | `$TRITON_HOME/.triton/cache` | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_AUTOTUNING` | 缓存autotune的选择结果。 | 关闭 | 支持 | 支持 |
@@ -70,12 +70,12 @@ TRITON_DEBUG=1 python3 run_kernel.py
 
 ```python
 import triton
-import triton.backends.ascend.runtime  # 触发Ascend后端注册，安装triton.knobs.ascend
+import triton.backends.ascend.runtime  # Register the Ascend backend and expose triton.knobs.ascend.
 
-# 查看一个分组的全部字段和当前取值
+# List all fields in a group and their current values.
 print(triton.knobs.ascend.knobs)
 
-# 读取、修改某个字段
+# Read and update a field.
 print(triton.knobs.compilation.dump_ir)
 triton.knobs.ascend.device_print = True
 ```
@@ -97,7 +97,7 @@ triton.knobs.ascend.device_print = True
 with triton.knobs.ascend.scope():
     triton.knobs.ascend.device_print = True
     kernel[grid](x, y, out)
-# 退出with块后恢复
+# The previous setting is restored after the with block.
 ```
 
 #### 模块级字段
@@ -105,7 +105,7 @@ with triton.knobs.ascend.scope():
 `propagate_env` 作用于 `triton.knobs` 整体，不属于任何分组，也没有对应环境变量，只能通过Python赋值：
 
 ```python
-triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
+triton.knobs.propagate_env = False  # Subsequent assignments no longer update os.environ.
 ```
 
 | 字段 | 环境变量 | 默认值 | 取值范围 | 说明 |
@@ -159,7 +159,7 @@ triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
 | `always_compile` | `TRITON_ALWAYS_COMPILE` | `False` | `True` / `False` | 忽略命中的编译缓存，强制重新编译。 |
 | `use_ir_loc` | `USE_IR_LOC` | `None` | `None` 或 `"ttir"` | 按TTIR文件的行号重建位置信息。直接以文本IR文件为输入时，可为输入文件创建位置快照。`ttadapter` 和 `npubin` 不支持作为阶段值。 |
 | `enable_asan` | `TRITON_ENABLE_ASAN` | `False` | `True` / `False` | Ascend不支持。 |
-| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `False` | `True` / `False` | 禁止向毕昇编译器请求行号信息。Ascend后端直接读取该环境变量，未设置时按 `True` 处理。 |
+| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `True` | `True` / `False` | 禁止向毕昇编译器请求行号信息。Ascend后端直接读取该环境变量，未设置时按 `True` 处理。 |
 | `front_end_debugging` | `TRITON_FRONT_END_DEBUGGING` | `False` | `True` / `False` | 前端错误发生时保留原始Python异常堆栈。 |
 | `allow_non_constexpr_globals` | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | `False` | `True` / `False` | 允许JIT前端引用非 `constexpr` 全局变量。 |
 | `instrumentation_mode` | `TRITON_INSTRUMENTATION_MODE` | `""` | `""`（关闭）、`"consan"` | Ascend不支持。 |
@@ -211,7 +211,7 @@ triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
 | 字段 | 环境变量 | 默认值 | 取值范围 | 说明 |
 |------|----------|--------|----------|------|
 | `fp32_default` | `TRITON_F32_DEFAULT` | `None` | `None`、`"ieee"`、`"hf32"`、`"tf32"`（映射为 `hf32`） | `tl.dot` 的默认FP32输入精度；`None` 时使用后端默认值 `ieee`。 |
-| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | 仅NVIDIA和AMD后端读取此项，用于设置 `enable_fp_fusion` 的默认值。Ascend接收 `enable_fp_fusion` 作为兼容字段，其值不控制浮点运算融合。Ascend 950纯SIMT的FMA控制见 `disable_fma`。 |
+| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | 仅NVIDIA和AMD后端读取此项，用于设置 `enable_fp_fusion` 的默认值。Ascend接收 `enable_fp_fusion` 作为兼容字段，其值不控制浮点运算融合。Ascend 950PR/950DT 纯 SIMT的FMA控制见 `disable_fma`。 |
 
 <a id="knobs-build"></a>
 
@@ -274,7 +274,7 @@ configs = [
 | Triton通用 | `ir_override` | 用给定文件覆盖同扩展名的编译阶段产物。 | `None`；文件路径 | 支持 | 支持 |
 | 编译模式与图优化 | `compile_mode` | `simd` 使用SIMD；`simd_simt_template` 在Atlas A2 products/Atlas A3 products使用SIMD，在Ascend 950PR&950DT products启用模板SIMT子路径；`simt_only` 使用纯SIMT。 | `"simd_simt_template"`；另可选 `"simd"`、`"simt_only"` | 支持前两项 | 支持全部 |
 | 编译模式与图优化 | `enable_graph_optimize` | 控制TTIR Graph Optimization。 | `True`；布尔值 | 支持 | 支持 |
-| 多缓冲 | `multibuffer` | 控制自动多缓冲总开关；`num_stages=1` 也会将其关闭。 | `True`；布尔值 | 支持 | 常规路径 |
+| 多缓冲 | `multibuffer` | 允许编译器交替使用多份缓冲区，使数据搬运与计算重叠；`num_stages=1` 也会将其关闭。 | `True`；布尔值 | 支持 | 常规路径 |
 | 多缓冲 | `multibuffer_mode` | 按 `gm`、`l1`、`l0c`、`ub` 设置多缓冲槽数；`1` 关闭该层多缓冲，大于 `1` 指定槽数。受 `multibuffer` 总开关控制，不能与 `num_stages` 同时显式设置。 | `None`；必须包含四个层级的字典，值为正的32位有符号整数 | 支持 | 常规路径 |
 | 多缓冲 | `set_workspace_multibuffer` | 设置workspace多缓冲级别；显式设置 `multibuffer_mode` 且 `gm>1` 时，NPU IR使用该GM槽数覆盖本值。 | `None`；整数，具体范围由NPU编译器决定 | 支持 | 常规路径 |
 | 同步 | `unit_flag` | 控制HIVM unit-flag同步。 | `None`；布尔值 | 支持 | 常规路径 |
@@ -297,7 +297,7 @@ configs = [
 | 算子优化 | `enable_preload` | 控制NPU编译器的preload优化。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_flatten` | 控制NPU编译器的flatten pass。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_auto_vectorize_v2` | 控制NPU编译器的AutoVectorizeV2。 | `None`；布尔值 | 支持 | 常规路径 |
-| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。 | `None`，不传开关；`"max-parallel"`、`"all-op"`、`"ub-aware-op"` | — | 常规路径 |
+| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。当前`"all-op"`会被pass直接跳过（等价于关闭VF fusion），有效策略为`"max-parallel"`和`"ub-aware-op"`。 | `None`，不传开关；`"max-parallel"`、`"ub-aware-op"` | — | 常规路径 |
 | 算子优化 | `enable_vf_stack_limit` | 在BiShengIR编译中根据向量函数（VF）的栈占用估算限制融合，降低栈溢出风险。 | `False`；布尔值 | — | 常规路径 |
 | 算子优化 | `hfusion_enable_multiple_consumer_fusion` | 控制多个消费者的HFusion。 | `None`；布尔值 | — | 常规路径 |
 | 算子优化 | `enable_hivm_batch_matmul` | 为BiShengIR编译启用batch matmul。 | `False`；布尔值 | — | 常规路径 |
@@ -347,7 +347,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 
 ### 已废弃的编译选项
 
-从kernel启动参数和 `triton.Config` 中删除以下选项；编译器会忽略其取值。
+从kernel启动参数和 `triton.Config` 中删除以下选项；编译器会忽略其取值：
 
 | 废弃选项 | 替代方式或当前行为 |
 |----------|--------------------------|
@@ -367,6 +367,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `enable_drop_unit_dims` | 如果目的是启用flatten，改用 `enable_flatten`。 |
 | `enable_linearize` | 无替代项。 |
 | `enable_simt_reorder_instruction` | 改用 `simt_optimization_mode`。 |
+| `simt_reorder_instruction` | 已并入 `simt_optimization_mode` 的首位。 |
 | `enable_vf_fusion` | 不再向NPU编译器透传。 |
 | `enable_mask_fallback_conversion` | 后端将mask fallback conversion固定为关闭。 |
 | `enable_nd2nz_on_vector` | 后端将Vector ND2NZ conversion固定为关闭。 |
@@ -375,7 +376,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `enable_ub_refine_opt` | 后端将UB refine optimization固定为关闭。 |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks由后端固定为关闭。 |
 | `graph_optimize_max_rewrites_per_function` | 每个函数的最大重写次数由后端固定为64。 |
-| `graph_optimize_rule_mask` | 旧字段的取值被忽略。 |
+| `graph_optimize_rule_mask` | 旧字段的取值被忽略；改用 `rule_mask` 选择Graph Optimization规则。 |
 | `graph_optimize_ub_capacity_bytes` | Graph Optimization UB预算由后端根据目标产品推导。 |
 | `grid_num_tiles` | 该值由后端根据静态grid自动注入。 |
 | `has_auto_blockify_blacklist_op` | 安全标记由编译器扫描TTIR生成。 |
@@ -396,7 +397,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 
 ### 已废弃的环境变量
 
-从启动脚本或运行环境中移除以下变量；编译器会忽略其取值。
+从启动脚本或运行环境中移除以下变量；编译器会忽略其取值：
 
 | 废弃环境变量 | 替代方式或当前行为 |
 |----------------|--------------------------|

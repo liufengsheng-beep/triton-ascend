@@ -88,6 +88,38 @@ def _independent_rows(X, Y, O, N, SX, SO, B: tl.constexpr):
 
 
 @triton.jit
+def shared_spatial_initializer(A, B, Bias, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                               DIRECTION: tl.constexpr, INIT: tl.constexpr, ACTIVATE: tl.constexpr,
+                               T: tl.constexpr = 32):
+    local = tl.arange(0, T)
+    rows = tl.arange(0, T)
+    cols = tl.arange(0, T)
+    ks = tl.arange(0, T)
+    if DIRECTION == 'm':
+        rows = tl.program_id(0) * T + rows
+    else:
+        cols = tl.program_id(0) * T + cols
+    a = tl.load(A + rows[:, None] * K + ks[None, :], (rows[:, None] < M) & (ks[None, :] < K), 0)
+    b = tl.load(B + ks[:, None] * N + cols[None, :], (ks[:, None] < K) & (cols[None, :] < N), 0)
+    if INIT == 'constant':
+        initial = tl.full((T, T), 1.25, tl.float32)
+    elif INIT == 'scalar':
+        initial = tl.full((T, T), 0, tl.float32) + tl.load(Bias)
+    elif INIT == 'matrix':
+        initial = tl.load(Bias + local[:, None] * T + local[None, :])
+    elif INIT == 'row':
+        bias = tl.load(Bias + local, local < M, 0)
+        initial = tl.broadcast_to(bias[:, None], (T, T))
+    else:
+        bias = tl.load(Bias + local, local < N, 0)
+        initial = tl.broadcast_to(bias[None, :], (T, T))
+    value = tl.dot(a, b, initial, input_precision='ieee')
+    if ACTIVATE:
+        value = value / (1 + tl.exp(-value))
+    tl.store(C + rows[:, None] * N + cols[None, :], value, (rows[:, None] < M) & (cols[None, :] < N))
+
+
+@triton.jit
 def batched_dot_grid(A, B, C, AXIS: tl.constexpr, TILE: tl.constexpr = 32):
     x, y, z = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     p = x + tl.num_programs(0) * (y + tl.num_programs(1) * z)
@@ -185,6 +217,46 @@ class TestVV:
     @pytest.fixture(autouse=True)
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)
+
+    @pytest.mark.parametrize('explicit_auto', [False, True])
+    def test_primed_baseline_reuses_dynamic_shapes_without_compilation(self, monkeypatch, explicit_auto):
+
+        @triton.jit(do_not_specialize=['start', 'end'])
+        def lookup(X, Y, start, end, B: tl.constexpr):
+            row = tl.program_id(0)
+            col = tl.arange(0, B)
+            value = tl.load(X + row * B + col)
+            tl.store(Y + row * B + col, tl.where((row >= start) & (row < end), value, 0))
+
+        options = dict(block_batching_factor='auto') if explicit_auto else {}
+        x = torch.arange(32, device='npu', dtype=torch.float32).reshape(1, 32)
+        out = torch.empty_like(x)
+        baseline = lookup[(1, )](x, out, 0, 1, 32, **options)
+        torch.npu.synchronize()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError('lookup recompiled after eager priming')
+
+        monkeypatch.setattr(lookup, 'compile', forbidden)
+        for rows, start in ((16, 1), (17, 16), (32, 0), (256, 37), (4096, 37)):
+            x = torch.arange(rows * 32, device='npu', dtype=torch.float32).reshape(rows, 32)
+            out = torch.empty_like(x)
+            assert lookup[(rows, )](x, out, start, rows - 1, 32, **options) is baseline
+            expected = x.cpu()
+            expected[:start] = 0
+            expected[-1] = 0
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        graph = torch.npu.NPUGraph()
+        try:
+            with torch.npu.graph(graph):
+                lookup[(rows, )](x, out, start, rows - 1, 32, **options)
+            x.fill_(3)
+            graph.replay()
+            expected[start:-1] = 3
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        finally:
+            torch.npu.synchronize()
+            graph.reset()
 
     @pytest.mark.parametrize('factor', [1, 3])
     def test_factor_tail_and_default(self, factor):
@@ -285,6 +357,7 @@ class TestVV:
         from triton.runtime.autotuner import autotune as generic_autotune
 
         seen = []
+        handles = []
 
         def bench(fn, quantiles):
             fn()
@@ -313,22 +386,30 @@ class TestVV:
             warmed = tuned.warmup(x, out, x.numel(), grid=grid, **options)
             for item in warmed:
                 if hasattr(item, 'result'):
-                    item.result()
+                    item = item.result()
+                handles.append(item)
             torch.npu.synchronize()
             assert (out == -123).all()
             kernel = tuned[grid](x, out, x.numel(), **options)
-            tuned[grid](x, out, x.numel(), **options)  # Best-config cache hit.
+            handles.append(kernel)
+            handles.append(tuned[grid](x, out, x.numel(), **options))  # Best-config cache hit.
             tuned.compile_parallel = False
             tuned.cache.clear()
-            tuned[grid](x, out, x.numel(), **options)  # Sequential candidate path.
+            handles.append(tuned[grid](x, out, x.numel(), **options))  # Sequential candidate path.
         torch.npu.synchronize()
-        assert seen and set(seen) == {1 if explicit is None else explicit}
         torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
         if explicit is None:
-            assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+            # Explicit F1 can reach ordinary JIT without automatic preparation.
+            assert set(seen) <= {1}
+            assert handles
+            for handle in handles:
+                assert handle.metadata.block_batching_factor == 1
+                assert not hasattr(handle, 'block_auto_selection') and not hasattr(handle, 'candidate')
         elif explicit == 'auto':
+            assert seen and set(seen) == {'auto'}
             assert hasattr(kernel, 'block_auto_selection')
         else:
+            assert seen and set(seen) == {explicit}
             assert_applied(kernel, explicit)
 
     @pytest.mark.parametrize('block_pointer', [False, True])
@@ -377,6 +458,77 @@ class TestVV:
             assert selection['selected_factor'] in (1, 2, 4)
             assert selection['candidate_plan']['candidates']
             assert selection['model'] == 'ttir-relative-v3'
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('factor', [2, 4, 'auto'])
+    @pytest.mark.parametrize('activate', [False, True])
+    def test_spatial_m_shared_bias(self, dtype, factor, activate):
+        self._check_shared_spatial_initializer('m', 4096, dtype, factor, 'column', activate)
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('factor', [2, 4, 'auto'])
+    @pytest.mark.parametrize('activate', [False, True])
+    def test_spatial_n_shared_bias(self, dtype, factor, activate):
+        self._check_shared_spatial_initializer('n', 4096, dtype, factor, 'row', activate)
+
+    @pytest.mark.parametrize('m,initializer', [(4096, 'constant'), (4096, 'scalar'), (4093, 'column'), (4097, 'column'),
+                                               (4096, 'matrix')])
+    def test_spatial_m_initializer_boundaries(self, m, initializer):
+        self._check_shared_spatial_initializer('m', m, torch.float16, 4, initializer, False)
+
+    @pytest.mark.parametrize('n,initializer', [(4096, 'constant'), (4096, 'scalar'), (4093, 'row'), (4097, 'row'),
+                                               (4096, 'matrix'), (4096, 'column')])
+    def test_spatial_n_initializer_boundaries(self, n, initializer):
+        self._check_shared_spatial_initializer('n', n, torch.float16, 4, initializer, False)
+
+    def _check_shared_spatial_initializer(self, direction, extent, dtype, factor, initializer, activate):
+        m, n = (extent, 32) if direction == 'm' else (32, extent)
+        k = 32
+        a = torch.empty((m, k), device='npu', dtype=dtype)
+        b = torch.empty((k, n), device='npu', dtype=dtype)
+        bias = torch.empty((32, 32) if initializer == 'matrix' else (32, ), device='npu')
+        storage = torch.full((m * n + 64, ), -12345., device='npu')
+        out = storage[32:-32].view(m, n)
+        for seed in range(3):
+            generator = torch.Generator().manual_seed(3700 + seed)
+            acpu = (torch.randn((m, k), generator=generator) * 0.25).to(dtype)
+            bcpu = (torch.randn((k, n), generator=generator) * 0.25).to(dtype)
+            initial = torch.randn(bias.shape, generator=generator) * 4
+            if seed == 1:
+                acpu.zero_()  # Isolate bias initialization from matrix products.
+            elif seed == 2:
+                initial.zero_()  # A loaded zero remains a runtime value.
+            a.copy_(acpu)
+            b.copy_(bcpu)
+            bias.copy_(initial)
+            expected = acpu.float() @ bcpu.float()
+            if initializer == 'constant':
+                expected += 1.25
+            elif initializer == 'scalar':
+                expected += initial[0]
+            elif initializer == 'matrix':
+                expected += initial.repeat(triton.cdiv(m, 32), triton.cdiv(n, 32))[:m, :n]
+            elif initializer == 'row':
+                expected += initial.repeat(triton.cdiv(m, 32))[:m, None]
+            else:
+                expected += initial.repeat(triton.cdiv(n, 32))[:n]
+            if activate:
+                expected = torch.nn.functional.silu(expected)
+            out.fill_(float('nan'))
+            kernel = shared_spatial_initializer[(triton.cdiv(extent,
+                                                             32), )](a, b, bias, out, m, n, k, direction, initializer,
+                                                                     activate, block_batching_factor=factor)
+            torch.npu.synchronize()
+            torch.testing.assert_close(out.cpu(), expected, rtol=1e-3, atol=1e-3)
+            assert (storage[:32] == -12345).all() and (storage[-32:] == -12345).all()
+            unsupported = initializer == 'matrix' or (direction == 'n' and initializer == 'column')
+            if unsupported or (factor != 'auto' and triton.cdiv(extent, 32) % factor):
+                assert kernel.last_launch['applied_factor'] == 1
+            elif factor != 'auto':
+                assert_applied(kernel, factor)
+                assert kernel.block_batching['cv_lowering'] == f'{direction}_concat_matmul'
+            else:
+                assert kernel.last_launch['applied_factor'] in (1, 2, 4)
 
     def test_graph_capture_uses_baseline(self):
         x = torch.arange(1024, device='npu', dtype=torch.float32)
@@ -550,7 +702,8 @@ class TestCV:
         assert handles[512] is not handles[4]
 
     @pytest.mark.parametrize('tile', [64, 128])
-    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, tile):
+    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, monkeypatch, tile):
+        batched_dot_grid.device_caches.clear()
         torch.manual_seed(883)
         acpu = torch.randint(-4, 5, (512, tile, tile)).half()
         bcpu = torch.randint(-4, 5, acpu.shape).half()
@@ -560,19 +713,31 @@ class TestCV:
         warmed = batched_dot_grid.warmup(a, b, out, 0, TILE=tile, grid=(4, ))
         torch.npu.synchronize()
         assert (out == -12345).all()
-        for groups in (4, 512, 4):
-            kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
-            torch.npu.synchronize()
-            if groups == 4:
-                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
-            elif tile > 64:
-                selection = kernel.block_auto_selection
-                assert selection['selected_factor'] == 1
-                assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
-                assert kernel.candidate is None
-            torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
-            if groups == 4:
+        with monkeypatch.context() as scoped:
+
+            def forbidden(*args, **kwargs):
+                raise AssertionError('batch matmul recompiled after eager priming')
+
+            scoped.setattr(batched_dot_grid, 'compile', forbidden)
+            for groups in (4, 512, 4):
+                out.fill_(-12345)
+                kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
+                torch.npu.synchronize()
                 assert kernel is warmed
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+                torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
+                assert (out[groups:] == -12345).all()
+
+        # Without a primed executable, the original automatic tile limit applies.
+        batched_dot_grid.device_caches.clear()
+        kernel = batched_dot_grid[(512, )](a, b, out, 0, TILE=tile)
+        torch.npu.synchronize()
+        if tile > 64:
+            selection = kernel.block_auto_selection
+            assert selection['selected_factor'] == 1
+            assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
+            assert kernel.candidate is None
+        torch.testing.assert_close(out.cpu(), product * 512, rtol=0, atol=0)
 
         kernel = batched_dot_grid[(4, )](a, b, out, 0, TILE=tile, block_batching_factor=2)
         torch.npu.synchronize()

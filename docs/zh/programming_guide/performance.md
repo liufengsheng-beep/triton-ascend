@@ -1,8 +1,10 @@
 # Triton算子性能调优指南
 
+本指南面向将 Triton 算子迁移到昇腾 NPU 或分析其性能的开发者。先通过性能数据定位瓶颈，再按分核、分块、流水或内存访问选择优化方法，并检查编译器实际采用的变换。
+
 ## 第一篇：基础篇 — 理解硬件差异，建立心智模型
 
-### 第1章GPU与NPU微架构差异：Triton算子开发迁移视角
+### 第1章 GPU与NPU微架构差异：Triton算子开发迁移视角
 
 - 1.1执行模型与Grid映射：Warp调度 → 物理核绑定
   - GPU：SIMT执行模型，32线程/Warp 锁步执行
@@ -11,25 +13,26 @@
     - 开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件负责调度
   - NPU：SIMD执行模型（默认），一个Program绑定一个AI Core，无线程概念
     - Grid与物理核**强绑定**：Grid规模超出物理核数时，Block需分批（轮转）调度，每次切换都会产生额外的设备侧开销（Block调度与参数装载、核内上下文初始化等）；且跨Block的存算流水线无法并行，前一个Block需排空流水线后，下一个Block才重新预热启动。
-    - `num_warps` / `num_stages` **无效**（NPU无Warp、无GPU式软件流水线）
+    - `num_warps` 在默认SIMD模式下**不参与分核**（NPU无Warp）；只有SIMT编译路径才映射为线程组大小（`num_warps × 32` 线程）
+    - `num_stages` 在Ascend上只映射为自动多缓冲开关：`1`关闭、非`1`值开启
     - 开发者需主动查询核心数并将Grid对齐：`grid = (num_cores,)` + 核内for循环
   - **对Triton代码的影响**：
-    - 迁移第一步：删除 `num_warps`、`num_stages`，加入 `multibuffer` 参数
-    - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel模式）
-    - 纯Vector算子用 `num_vectorcore`（910\_95 为aicore的2倍），CV融合算子用 `num_aicore`
+    - 迁移第一步：SIMD kernel删除 `num_warps`；`num_stages` 若要保留，只应使用 `1`/`2`，或改用语义更直接的 `multibuffer` 参数
+    - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel，即用有限的 program 循环处理多个任务块）
+    - 纯Vector算子用 `num_vectorcore`（910\_95 为 AI Core 数的 2 倍），CV融合算子用 `num_aicore`
 - 1.2片上存储管理：Shared Memory手动管理 → UB编译器管理
   - GPU：Shared Memory（48-164 KB/SM）由程序员手动控制
     - 通过 `num_stages` 隐式控制Shared Memory多缓冲深度
     - Tensor Core输出直接写入寄存器，后续运算立即可用
     - 开发者通过 `__shared__` 或Triton编译器间接管理Shared Memory布局
-  - NPU：UB（248KB可用）由编译器全权管理，开发者**不能手动分配**
-    - UB是Vector的唯一工作区：所有 `tl.load` 的数据、中间计算结果、`tl.store` 前的数据都在UB
-    - Cube输出进入L0C（256KB），需经fixpipe搬到UB后Vector才能处理
+  - NPU：编译器负责给向量运算的片上缓冲区分配 UB（Unified Buffer）。每核 UB 容量取决于芯片型号
+    - A3（Ascend910\_93）的每核 UB 为 192 KiB（196608 B）。A5（Ascend950）的每核 UB 物理容量为 256 KiB，非 SIMD/SIMT 混合执行时可用 248 KiB（253952 B）。混合执行时，上限为 216 KiB。详见 CANN 的 [GetRuntimeUBSize 说明](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/tool_interface/system_resources_and_variables/GetRuntimeUBSize.md)。
+    - Cube 的累加结果存放在 L0C，后续向量计算还涉及数据搬运。A3 和 A5 的每核 L0C 容量分别为 128 KiB 和 256 KiB
     - 开发者通过 `BLOCK_SIZE` **间接控制** UB占用（而非直接分配Shared Memory）
-    - `multibuffer=True` 启用双缓冲，但UB可用空间减半（248KB → 124KB）
+    - 启用 `multibuffer` 后，被编译器选中进行双缓冲的数据块需要两份 UB 空间，其他缓冲区按实际副本数计算
   - **对Triton代码的影响**：
     - `BLOCK_SIZE` 不仅是Tiling参数，还直接决定UB占用——选错即 `ub overflow` 编译错误
-    - UB预算公式：`Σ(每个 tensor 的 BLOCK_SIZE × dtype_size) ≤ 248KB`（开启multibuffer则 ≤ 124KB）
+    - 可按同时存活的缓冲区估算峰值：把各块的元素数、每元素字节数与实际副本数相乘后求和，并为临时缓冲区和对齐留出空间，再与目标芯片的 UB 容量比较
     - 大BLOCK + 核内二级分块（`BLOCK_SIZE_SUB`）是NPU常用模式：核间大块控并行度，核内小块控UB
 
 ***
@@ -44,7 +47,7 @@
     - 采集schedule设计（wait / warmup / active / repeat）
   - msprof op命令行：单算子级性能剖析
   - 仿真流水图（离线采集）
-  - 辅助分析环境变量：`TRITON_PRINT_AUTOTUNING` / `TRITON_ALL_BLOCKS_PARALLEL` / `TRITON_DEBUG` / `TRITON_BENCH_METHOD`
+  - 辅助分析环境变量：`TRITON_PRINT_AUTOTUNING` / `TRITON_DEBUG` / `TRITON_BENCH_METHOD`（`TRITON_ALL_BLOCKS_PARALLEL` 已废弃，设置后只打印告警，不再改变自动block映射）
   - **仓库文档参考**（部分覆盖，按内容相关度排序）：
     - 上板采集与PipeUtilization数据解读（走msprof命令行路径，非 torch\_npu.profiler）：[profiling.md](../debug_guide/profiling.md)
     - `torch_npu.profiler` 计时路径的实现与"设置预热和运行次数"（warmup/repeat，do\_bench\_npu 内部机制）：[do\_bench\_npu\_guide.md](../debug_guide/do_bench_npu_guide.md)
@@ -54,7 +57,7 @@
   - 指标来源：采集阶段的 op\_summary / PipeUtilization.csv（见2.1）
   - `aiv_vec_ratio`（Vector利用率，理想 > 80%）
   - `aiv_mte2_ratio`（搬入占比，理想 < 50%）
-  - `aiv_scalar_ratio`（标量利用率，警惕 > 30% 的标量退化）
+  - `aiv_scalar_ratio`（标量利用率；占比偏高时检查原本可并行的运算是否被逐元素串行执行）
   - `aic_cube_ratio`（Cube利用率，理想 > 80%）
 - 2.3结果可视化与流水图解读（怎么直观呈现）
   - TensorBoard可视化与结果解读（当前仓库无直接覆盖，参考PyTorch profiler官方文档）
@@ -70,13 +73,25 @@
 
 ## 第三篇：调优篇 — 系统化性能优化方法论
 
-### 第3章Grid映射与分核策略：让所有核心都饱和
+### 第3章 Grid映射与分核策略：让所有核心都饱和
 
 > **核心理念**：NPU的Grid与物理核强绑定，分核策略直接决定硬件利用率。优化的第一步不是改算法，而是确保每个核心都有足够的工作量。
 >
-> **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如 910\_95 有 \~40 个AICore，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
+> **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如 910\_95 有 \~40 个 AI Core，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
 >
-> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。因此有两种核心数：`num_aicore`（AI Core总数，含Cube+Vector）和 `num_vectorcore`（Vector核数，910\_95 上为aicore的2倍）。查询方式：`import triton.runtime.driver as driver; properties = driver.active.utils.get_device_properties(device); aicore_num = properties["num_aicore"]; vector_num = properties["num_vectorcore"]`。选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
+> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。设备属性暴露两种核心数：`num_aicore` 对应 `cube_core_num`（Cube核/AI Core数量）和 `num_vectorcore` 对应 `vector_core_num`（Vector核数，910\_95 上为 AI Core 数的 2 倍）。查询当前设备的核数：
+>
+> ```python
+> import torch
+> import torch_npu
+> from triton.runtime import driver
+>
+> properties = driver.active.utils.get_device_properties(torch.npu.current_device())
+> aicore_num = properties["num_aicore"]
+> vector_num = properties["num_vectorcore"]
+> ```
+>
+> 选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
 >
 > **（3）coreDim硬件约束。** NPU的Grid各维度乘积受 `coreDim ≤ 65535 (UINT16_MAX)` 硬件约束——这是硬件调度器用16位整数索引 program\_id 的限制。多维Grid（如 `(blocks_m, q_head, batch)` = `(128, 32, 8)` = 32768）在head数和batch数较大时容易触及上限，编译报错 `coreDim exceeds UINT16_MAX`。展平为一维 `(NUM_CORES,)` 可彻底规避此约束。
 
@@ -206,7 +221,7 @@
 - 3.4 Sorted Round-Robin负载均衡：稀疏注意力的任务不均衡问题
   - **问题**：稀疏注意力（Flex Attention / SWA）与GQA场景中，不同任务块的工作量差异极大：causal mask使上三角全零，前几个query block只需处理少量key block，而最后一个query block要处理全部key block。此时若按stride方式遍历任务（`range(pid, total, num_cores)`），各核任务大小混杂不均，导致各核总工作量严重失衡：分配到靠后query block的核满载，分配到靠前的核大量空转。
   - **方案**：主机端先枚举所有任务 → 计算workload（如每个query block需处理的key block数）→ 按workload降序排序 → 以轮询方式分配到各核（round-robin）→ kernel端通过任务张量读取本核的任务列表
-  - **原理**：降序排序保证大任务优先被分配，轮询则让每个核在排序序列上等距采样（核0取第1、第C+1、第2C+1...大的任务），因此各核拿到的任务集合在大小分布上高度同构，总工作量趋于均衡；同时避免"最后才遇到一个超大任务，已无处摊平"的情况。
+  - **原理**：降序排序保证大任务优先被分配，轮询则让每个核在排序序列上等距采样（共有 C 个核时，核 0 领取按降序排列的第 1、第 C+1、第 2C+1 个任务，依此类推），因此各核拿到的任务集合在大小分布上高度同构，总工作量趋于均衡；同时避免"最后才遇到一个超大任务，已无处摊平"的情况。
 
   ```python
   # ── Before: stride traversal inside the kernel, workload heavily imbalanced across cores ──
@@ -252,13 +267,13 @@
   - **案例**：FlexAttention — 主机端sorted round-robin分配，消除causal mask导致的工作量不均
   - **案例**：SWA prefill — 滑动窗口场景的workload排序分配
 
-### 第4章Tiling与分块策略：在UB约束下找到最优分块
+### 第4章 Tiling与分块策略：在UB约束下找到最优分块
 
 > **核心理念**：BLOCK\_SIZE 不仅是Tiling参数，还直接决定UB占用——选错即 `ub overflow`。Tiling的本质是在UB容量、对齐约束和计算效率之间找到最优平衡点。
 >
-> **（1）UB容量与预算公式。** NPU的UB（Unified Buffer）是Vector的唯一工作区——所有 `tl.load` 的数据、中间计算结果、`tl.store` 前的数据都在UB。910\_95（A5）的UB硬件为256KB，编译器预留8KB后实际可用 **248KB**；910B（A2）的UB为 **192KB**。与GPU的Shared Memory（开发者手动管理、通过 `__shared__` 或 `num_stages` 间接控制）不同，NPU的UB由编译器全权管理，开发者通过 `BLOCK_SIZE` **间接控制** UB占用。UB预算公式：`所需UB = Σ(每个 tensor 的 BLOCK_SIZE × dtype_bytes) × multibuffer副本数 ≤ UB可用`。例如FP16的RMSNorm kernel，输入 `x` (BLOCK\_SIZE×2B) + weight `w` (BLOCK\_SIZE×2B) + 输出 `y` (BLOCK\_SIZE×2B) + 中间 `mean/var` (32B) ≈ BLOCK\_SIZE×6B + 32B。开启 `multibuffer=True` 后UB可用空间减半（910\_95 为124KB，910B为96KB），因为双缓冲需要两份UB空间。超出UB容量时编译报错 `ub overflow`，必须减小 BLOCK\_SIZE 或减少核内同时存活的tensor数量。
+> **（1）UB 容量与预算。** 编译器按目标芯片分配 UB。以 CANN 平台配置中的 `ub_size` 为例，A3（Ascend910\_93）为 196608 B（192 KiB），A5（Ascend950）为 253952 B（248 KiB）。估算某一时刻的占用时，将每个存活缓冲区的元素数、每元素字节数与副本数相乘后求和。例如，三个同时存活的 FP16 块各含 `BLOCK_SIZE` 个元素，单缓冲共需 `6 × BLOCK_SIZE` 字节；若仅输入块使用双缓冲，则多出 `2 × BLOCK_SIZE` 字节。还要计入类型转换、归约等临时缓冲区和对齐开销。遇到 `ub overflow` 时可缩小核内分块，或减少同时存活的缓冲区。
 >
-> **（2）对齐约束。** NPU有两层对齐要求：**Vector尾轴32B连续对齐**是硬约束——FP16（2B）尾轴元素须为16的倍数，FP32（4B）须为8的倍数，否则DMA引擎无法发起连续搬运；**CV融合算子（含** **`tl.dot`）要求512B对齐**——FP16尾轴元素须为256的倍数，因为Cube单元的矩阵分块粒度更大。非对齐场景需要额外的Mask处理（加载时用mask截断多余元素），但会引入性能开销。此外，单值缓冲区（如归约结果 mean/var/max/sum）逻辑上只需4B，但硬件要求32B对齐，实际分配32B。
+> **（2）对齐约束。** 规划连续搬运时，32 B 对应 16 个 FP16 元素或 8 个 FP32 元素。对于紧密排列的二维张量，还需检查每行起始地址和行步长。逻辑尾轴可以不是这些元素数的倍数，可用掩码保护尾部读写；见 4.3 的 300 列示例。含 `tl.dot` 的分块还需满足目标芯片上矩阵指令的数据类型、布局与形状约束。
 >
 > **（3）计算效率与分块大小的关系。** 大BLOCK提升Cube利用率和数据复用（矩阵乘的 BLOCK\_M×BLOCK\_N 越大，每个元素被复用的次数越多），但受UB容量限制；小BLOCK增加Grid分核数（更多并行度），但Cube利用率低。NPU上Cube单元的最优分块通常是128（`BLOCK_M=BLOCK_N=BLOCK_K=128` 是Fused MatMul的收敛值），因为Cube的 `mmad` 指令以128×128矩阵为基本计算单元。对于纯Vector算子（无 `tl.dot`），BLOCK\_SIZE 可以更大（如Softcap的 BLOCK\_SIZE=2048），因为Vector的UB压力小于CV融合算子。
 
@@ -301,83 +316,102 @@
   ```
 
   - **案例**：Softcap — 新增 `BLOCK_NUM` 参数（1/2/4/8/16/32/64），核内循环处理多块，BLOCK\_SIZE×BLOCK\_NUM 决定每program总数据量
-- 4.2 1D展平替代2D：小shape场景的索引开销消除
-  - **问题**：小shape下2D row-blocked kernel的2D索引开销占比高——`offsets = row[:, None] * stride + col[None, :]` 需要二维广播乘加，当 `n_cols` 较小时（如 head\_dim=128），索引计算的时间接近甚至超过实际计算时间
-  - **方案**：改为1D flatten kernel，将二维 `(rows, cols)` 展平为一维 `rows*cols`，消除2D索引，提升内存合并（连续地址访问）
+- 4.2 1D 展平替代 2D：减少小 shape 下的索引开销
+  - 逐元素 GELU 可以按二维行列计算偏移，也可以把连续的输入和输出展平为一维，省去二维索引的广播乘加。对转置或带行间填充的视图，需要按实际 stride 计算偏移。
+  - 下面用同一份输入运行两种实现，并分别与 PyTorch 的 tanh 近似 GELU 比较。形状选用 `(5, 127)`，覆盖两种分块的尾部。可将代码保存为 Python 文件直接运行。
 
   ```python
-  # ── Before: 2D kernel, high indexing overhead for small shapes ──
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+  from triton.language.extra.cann import libdevice
+
+
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_rows, n_cols, ...,
-                      BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-      pid_m = tl.program_id(0)
-      pid_n = tl.program_id(1)
-      row = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-      col = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-      # 2D indexing: row offset × stride + column offset
-      offsets = row[:, None] * n_cols + col[None, :]
-      mask = (row[:, None] < n_rows) & (col[None, :] < n_cols)
-      x = tl.load(x_ptr + offsets, mask=mask)
-      y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
-      tl.store(y_ptr + offsets, y, mask=mask)
+  def gelu_tanh(x):
+      return 0.5 * x * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
 
-  grid = (triton.cdiv(n_rows, BLOCK_M), triton.cdiv(n_cols, BLOCK_N))
 
-  # ── After: 1-D flattened kernel, eliminates 2D indexing ──
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_elements, ...,
-                      BLOCK_SIZE: tl.constexpr):
-      pid = tl.program_id(0)
-      # 1-D contiguous offsets, no 2D broadcasting
-      offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-      mask = offsets < n_elements
-      x = tl.load(x_ptr + offsets, mask=mask)
-      y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
-      tl.store(y_ptr + offsets, y, mask=mask)
+  def gelu_2d(x_ptr, y_ptr, rows, cols, BM: tl.constexpr, BN: tl.constexpr):
+      r = tl.program_id(0) * BM + tl.arange(0, BM)
+      c = tl.program_id(1) * BN + tl.arange(0, BN)
+      offsets = r[:, None] * cols + c[None, :]
+      mask = (r[:, None] < rows) & (c[None, :] < cols)
+      x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+      tl.store(y_ptr + offsets, gelu_tanh(x), mask=mask)
 
-  grid = (triton.cdiv(n_rows * n_cols, BLOCK_SIZE),)
+
+  @triton.jit
+  def gelu_1d(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+      offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+      mask = offsets < n
+      x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+      tl.store(y_ptr + offsets, gelu_tanh(x), mask=mask)
+
+
+  if __name__ == "__main__":
+      rows, cols = 5, 127
+      x = torch.linspace(-4, 4, rows * cols, dtype=torch.float32).reshape(rows, cols)
+      expected = torch.nn.functional.gelu(x, approximate="tanh")
+      x = x.to("npu")
+      y_2d = torch.full_like(x, float("nan"))
+      y_1d = torch.full_like(x, float("nan"))
+      gelu_2d[(triton.cdiv(rows, 4), triton.cdiv(cols, 64))](x, y_2d, rows, cols, BM=4, BN=64)
+      gelu_1d[(triton.cdiv(x.numel(), 128),)](x, y_1d, x.numel(), BLOCK=128)
+      for y in (y_2d, y_1d):
+          torch.testing.assert_close(y.cpu(), expected, atol=1e-5, rtol=1e-5)
+      print("GELU 2D/1D passed")
   ```
 
-  - **案例**：GELU / SiLU — `n_cols <= 10240` 或 `n_rows < num_cores` 时切换到1D flatten kernel
-- 4.3移除 next\_power\_of\_2：避免不必要的padding
-  - **问题**：`next_power_of_2(d)` 将实际维度向上取整到2的幂（如d=300 → 512，d=192 → 256），导致padding浪费UB空间（多分配70% 的UB）和多余循环迭代。更关键的是，当 `BLOCK_DIN = next_power_of_2(Din)` 使 `BLOCK_DIN > Din` 时，归约循环需要执行多次（无法单Pass完成），阻碍算子融合
-  - **方案**：当实际维度满足32B对齐要求时（FP16的d须为16的倍数），直接使用实际维度 `D_ROUNDED = d`，消除padding浪费并使循环只执行一次
+  - **案例**：GELU / SiLU 的逐元素计算可以使用这一方式。可针对目标芯片和实际形状分别测量两种实现，再决定切换阈值。
+- 4.3 按实际尾轴选择分块，减少 padding
+  - 对于 FP16，240 个元素占 480 B，正好是 15 个 32 B。Triton Ascend 支持在 `tl.arange` 中使用这样的非二次幂宽度，可以直接选 240，省去 `next_power_of_2(240) = 256` 时的 16 个填充元素。
+  - 300 个 FP16 元素占 600 B，除以 32 B 余 24 B。下面保留逻辑宽度 300，使用 512 个索引和尾部掩码，避免越界。归约的填充元素取零，均方值的分母始终为实际列数。分块宽度本身不能决定最终的归约指令数或流水线效率。
 
   ```python
-  # ── Before: round up to a power of 2, padding waste + multiple loop iterations ──
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+
+
   @triton.jit
-  def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_rows, ...,
-                         D_ROUNDED: tl.constexpr):
-      # D_ROUNDED = triton.next_power_of_2(d)
-      # when d=300, D_ROUNDED=512, wasting UB space for 212 extra elements
-      offs_d = tl.arange(0, D_ROUNDED)
-      mask_d = offs_d < d  # mask needed to clip the padding region
-      x = tl.load(x_ptr + row * d + offs_d, mask=mask_d, other=0.0)
-      # when D_ROUNDED > d, the reduction loop may run multiple times
-      mean = tl.sum(x * x, axis=0) / d
-      ...
+  def rmsnorm(x_ptr, w_ptr, y_ptr, D: tl.constexpr, BLOCK: tl.constexpr):
+      row = tl.program_id(0)
+      col = tl.arange(0, BLOCK)
+      offsets = row * D + col
+      if BLOCK == D:
+          x = tl.load(x_ptr + offsets).to(tl.float32)
+          w = tl.load(w_ptr + col).to(tl.float32)
+      else:
+          x = tl.load(x_ptr + offsets, mask=col < D, other=0.0).to(tl.float32)
+          w = tl.load(w_ptr + col, mask=col < D, other=0.0).to(tl.float32)
+      scale = tl.rsqrt(tl.sum(x * x, axis=0) / D + 1e-5)
+      y = x * scale * w
+      if BLOCK == D:
+          tl.store(y_ptr + offsets, y)
+      else:
+          tl.store(y_ptr + offsets, y, mask=col < D)
 
-  # Call site
-  D_ROUNDED = triton.next_power_of_2(d)  # 300 → 512
 
-  # ── After: use the real dimension directly, no padding + single loop pass ──
-  @triton.jit
-  def rmsnorm_fwd_kernel(x_ptr, w_ptr, y_ptr, n_rows, ...,
-                         D_ROUNDED: tl.constexpr):
-      # D_ROUNDED = d (when d satisfies 32B alignment)
-      offs_d = tl.arange(0, D_ROUNDED)
-      # D_ROUNDED == d, no mask needed (already aligned)
-      x = tl.load(x_ptr + row * d + offs_d)
-      # D_ROUNDED == d, loop runs once → single-pass fusion
-      mean = tl.sum(x * x, axis=0) / d
-      ...
-
-  # Call site
-  D_ROUNDED = d  # use 300 directly (assuming 300 is a multiple of 16, or already aligned)
+  if __name__ == "__main__":
+      torch.manual_seed(0)
+      for d in (240, 300):
+          x = torch.randn(7, d, dtype=torch.float16)
+          w = torch.randn(d, dtype=torch.float16)
+          ref = x.float() * torch.rsqrt(x.float().square().mean(dim=1, keepdim=True) + 1e-5) * w.float()
+          x, w = x.to("npu"), w.to("npu")
+          blocks = (triton.next_power_of_2(d), d) if d == 240 else (triton.next_power_of_2(d),)
+          for block in blocks:
+              y = torch.full_like(x, float("nan"))
+              rmsnorm[(x.shape[0],)](x, w, y, D=d, BLOCK=block)
+              torch.testing.assert_close(y.cpu(), ref.half(), atol=2e-3, rtol=2e-3)
+              print(f"RMSNorm D={d}, BLOCK={block} passed")
   ```
 
-  - **案例**：RMSNorm — `D_ROUNDED=triton.next_power_of_2(d)` → `D_ROUNDED=d`，使归约循环只执行一次
-  - **案例**：Gate RMSNorm — `BLOCK_DIN=min(3264, next_power_of_2(Din))` → `BLOCK_DIN=Din`，使循环只执行一次，实现单Pass融合
+  - **案例**：RMSNorm 或 Gate RMSNorm 按尾轴归约时，可先检查 dtype、行步长及 UB 预算，再比较实际宽度和向上取整的分块。
 - 4.4 SWA循环结构优化：合并vs拆分
   - **问题**：滑动窗口注意力（SWA）中，全局窗口块（始终满密度，无需local mask）和非全局窗口块（需causal+local mask）的循环结构影响性能。两种循环结构在不同全局窗口占比下性能差异显著
   - **两种策略**（根据全局窗口占比选择）：
@@ -424,13 +458,13 @@
 
   - **案例**：SWA prefill — 根据全局窗口占比选择合并或拆分策略
 
-### 第5章Autotune调优策略：让调优器替你找到最优配置
+### 第5章 Autotune调优策略：让调优器替你找到最优配置
 
 > **核心理念**：NPU的最优BLOCK尺寸取决于UB容量、数据类型、矩阵形状和硬件架构的复杂交互，人工试错效率低下。Autotune让调优器自动搜索最优配置，是NPU算子调优的标准武器。
 >
-> **（1）Config内容差异。** GPU的 `triton.Config` 包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU的Config **仅含Tiling参数**——`num_stages` 和 `num_warps` 在NPU上无意义（NPU无GPU式warp和软件流水线stage），必须移除。NPU的流水线并行通过 `multibuffer`（UB双缓冲）和核内 `for` 循环实现，而非 `num_stages`。此外，NPU的Config可以将编译参数（如 `multibuffer`、`vf_fusion_mode`）作为搜索维度。
+> **（1）Config内容差异。** GPU的 `triton.Config` 包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU上这些字段的语义不同：`num_warps` 在默认SIMD模式下不影响分核，只有SIMT编译路径才映射为线程组大小；`num_stages` 仅映射为自动多缓冲开关（`1`关闭、非`1`值开启；`max_autotune`只接受`[1, 2]`），而 `triton.Config` 未显式设置时默认是`3`，直接用于`max_autotune`会报错。NPU的流水线并行通过 `multibuffer`（UB双缓冲）和核内 `for` 循环实现。NPU的Config也可以将编译参数（如 `multibuffer`、`vf_fusion_mode`）作为搜索维度，但 `num_warps`/`num_stages` 不应再按GPU语义使用。
 >
-> **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，如FP16（2B）3 buffers时 248KB/(2×3) ≈ 40960元素。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
+> **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，例如，按 A3 的 192 KiB 估算，三个各含一份的 FP16 缓冲区最多容纳 `196608 / (2 × 3) = 32768` 个元素/缓冲区，还需为其他存活数据和对齐留出余量。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
 >
 > **（3）Key参数化与缓存。** `key` 参数指定调优触发维度——当key值变化时重新调优，相同值复用缓存。NPU上需要特别注意：不同dtype（fp16 vs bf16）的UB占用不同（bf16和fp16都是2B，但中间计算可能不同），应将dtype加入key；不同算子属性（如FA的 QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT）影响最优Tiling，也应加入key。Autotune的首次运行会尝试所有候选Config，配置数过多会显著增加首次运行时间——建议总配置数控制在20个以内，使用 `prune_configs_by` 提前剪枝不可行配置。
 
@@ -564,18 +598,17 @@
   # ── include compile parameters in the search ──
   @triton.autotune(
       configs=[
-          # try multibuffer and vf_fusion_mode once each for the same BLOCK
+          # try multibuffer and the supported vf_fusion_mode values for the same BLOCK
           triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="max-parallel"),
           triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="ub-aware-op"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="all-op"),
           triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="max-parallel"),
           triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="ub-aware-op"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="all-op"),
       ],
       key=["M", "N"],
   )
   ```
 
+  - **注意**：当前NPUIR中 `vf_fusion_mode="all-op"` 会被VFFusion pass直接跳过（等价于关闭VF fusion），因此不要把它作为有效搜索维度；可用的取值是 `"max-parallel"`（默认）和 `"ub-aware-op"`，`None` 表示使用编译器默认值。
   - **案例**：RMSNorm — `enable_vf_fusion` 作为搜索维度加入autotune configs（注意：`enable_vf_fusion` 已废弃，不再透传给NPU编译器，请改用 `vf_fusion_mode`）
   - **案例**：RoPE — `multibuffer` 作为搜索维度加入autotune configs
 - 5.6 autotune结果磁盘缓存：避免重复调优
@@ -708,7 +741,7 @@
 
   **调优缓存与编译缓存需要分别处理**：缩小autotune key只减少benchmark次数。如果将每步变化的真实长度标为 `tl.constexpr`，即使命中调优缓存，JIT仍可能为每个长度编译新版本。上述示例将真实长度保留为运行时参数，并用 `do_not_specialize` 避免按该标量的值或对齐特征进一步特化；它不禁止 `seq_bucket` 作为autotune key。有限的 `BLOCK_SIZE: tl.constexpr` 仍会对应不同编译版本，可在上线前预热各桶或分派分支。`prune_configs_by` 只能减少每次搜索的候选数，无法消除大量精确长度带来的新key。
 
-### 第6章CV流水线优化：让Cube和Vector并行工作
+### 第6章 CV流水线优化：让Cube和Vector并行工作
 
 > **核心理念**：NPU的Cube和Vector是物理分离的两个执行单元——不优化则串行执行，流水线气泡严重。CV流水线优化的核心是让Cube和Vector并行工作，消除气泡。
 >
@@ -838,7 +871,7 @@
 >
 > **（1）专用DMA引擎与物理分离。** GPU上 `tl.load` / `tl.store` 通过SM内部的 LD/ST 队列执行，与计算共享Warp调度资源——需要 `cp.async` + `num_stages` 显式管理异步拷贝才能实现存算重叠，否则load和compute串行执行。NPU则有**物理独立的专用DMA引擎**：MTE2（GM↔L1/UB，数据搬入引擎）和MTE3（UB→GM/L1，数据搬出引擎），与 Vector/Cube 计算单元是不同的硬件Pipeline（PIPE\_MTE2/PIPE\_MTE3 vs PIPE\_V/PIPE\_M）。这意味着DMA搬运和计算**天然并行**——当MTE2搬入下一块数据时，Vector可以同时处理当前块数据，无需开发者显式管理异步操作。
 >
-> **（2）multibuffer双缓冲机制。** `multibuffer=True` 启用UB双缓冲（Ping-Pong）：将UB分为两份，一份供当前块计算（Vector读取），另一份供下一块搬入（MTE2写入），两份交替使用。这使得下一块的MTE2搬入与当前块的Vector计算**自动重叠**——无需修改代码逻辑，只需开启参数。权衡：开启后UB可用空间减半（910\_95 从248KB → 124KB，910B从192KB → 96KB），可能需要减小 BLOCK\_SIZE。910\_95 的multibuffer **默认关闭**（需显式 `multibuffer=True`），910B默认开启。
+> **（2）multibuffer双缓冲机制。** `multibuffer=True` 允许编译器为适合流水执行的数据块分配两份 UB 缓冲，一份用于当前块计算，另一份用于搬入下一块。估算峰值时，对双缓冲的块计入两份空间，其余缓冲按实际占用计算（见 1.2 节）。需要区分两层默认值：直接launch时编译器选项 `multibuffer` 默认是 `True`（910B与910\_95相同），只有显式 `multibuffer=False` 或 `num_stages=1` 才会关闭；autotune层另有自己的默认——910\_95（register-based）autotune默认关闭multibuffer，910B默认开启，配置展开时会按相反默认值生成一组对比配置。
 >
 > **（3）核内for循环——存算并行的标准模式。** 持久化kernel（Grid = 物理核数）的核内 `for` 循环天然形成软件流水线——上一轮compute与下一轮load自动重叠。这是因为循环内 `tl.load`（MTE2）和 `tl.dot`/计算（Cube/Vector）分属不同PIPE，编译器自动调度它们并行执行。循环不变量外提（hoisting）和指针基址+offset重算（避免 `+=`）直接影响DMA并行效率——循环内重复加载不变量或使用 `+=` 引入RAW依赖都会阻止MTE2并行发射。
 
@@ -935,8 +968,8 @@
   - **案例**：RMSNorm — 每轮处理2行（`pid*2` 步长），双路 load/compute/store
 - 7.3 multibuffer启用：Ping-Pong双缓冲
   - **问题**：当不启用Ping-Pong双缓冲时，load和compute串行执行——MTE2搬入完成后Vector才能开始计算，MTE2在Vector计算期间空闲
-  - **方案**：当前multibuffer已默认开启，或者通过设置 `multibuffer=True` 的方式手动启用，UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用
-  - **权衡**：开启后UB可用空间减半（248KB → 124KB），需评估对 BLOCK\_SIZE 的影响——可能需要减小 BLOCK\_SIZE 或减少核内同时存活的tensor
+  - **方案**：直接launch时编译器选项 `multibuffer` 默认是 `True`，也可以用 `multibuffer=True` 显式启用；UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用。autotune场景下910\_95的默认值不同（默认关闭），如需开启请在`triton.Config`中显式设置`multibuffer=True`
+  - **权衡**：双缓冲增加参与流水的数据块副本。若预计峰值超过目标芯片的 UB 预算，可减小 `BLOCK_SIZE` 或减少同时存活的张量
 
   ```python
   # ── Before: multibuffer explicitly disabled (multibuffer=False), load and compute are serial ──
@@ -1092,44 +1125,47 @@
 
   - **案例**：Gate RMSNorm — 两趟融合为单趟，gated值全程保留在寄存器
   - **案例**：RMSNorm单pass — 配合 `BLOCK_DIN=Din`（移除 next\_power\_of\_2）使归约循环只执行一次
-- 8.3维度融合：多Head一次加载 + 头循环展平
-  - **问题一**：逐head加载数据，核内head循环串行执行——每个head独立发起GM load，MTE2搬运串行，且head循环的循环开销（索引计算、边界检查）重复执行
-  - **方案一（3D Block Pointer）**：用3D block\_ptr `(BLOCK, Q_HEAD_NUM, V_DIM)` 一次加载所有head，利用硬件DMA描述符的多维搬运能力，单次MTE2完成所有head数据搬入
-  - **问题二**：核内头循环串行处理各KV head，无法利用核间并行
-  - **方案二（头展平到Grid）**：将核内头循环展平到Grid维度，`h = pid % num_kv_heads`，让不同核并行处理不同head
+- 8.3 维度融合：多 Head 加载与 Grid 并行
+  - 对连续布局 `(tokens, heads, dim)`，3D block pointer 的步长是 `(heads * dim, dim, 1)`，起点 `offsets` 和块大小 `block_shape` 均按相同的维度顺序填写。
+  - 下面用 RoPE 的分半旋转 `(left, right) → (−right, left)` 比较两种划分。`TILE_HEADS=heads` 时一个 program 处理同一 token 块的所有 head。`TILE_HEADS=1` 时把 head 展平到一维 Grid，使不同 head 可由不同 program 处理。
+  - 示例使用偶数 `dim`、整除 `heads` 的 `TILE_HEADS`，并在 token 轴显式检查最后一个不满块的边界。两种划分均可在 Ascend910B4 上运行。
 
   ```python
-  # ── 3D Block Pointer: load all heads at once (RoPE) ──
-  # Before: per-head loads, serial head loop inside the kernel
-  for head in range(num_heads):
-      x = tl.load(make_block_ptr(
-          base=in_ptr + begin * head * DIM + head * DIM,
-          shape=(len, DIM),          # 2D: single head
-          strides=(head * DIM, 1),
-          block_shape=(BLOCK_M, DIM // 2),
-      ))
-      # ... rotation compute ...
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
 
-  # After: 3D block_ptr loads all heads at once
-  x = tl.load(make_block_ptr(
-      base=in_ptr + begin * head * DIM,
-      shape=(len, head, DIM),        # 3D: all heads
-      strides=(head * DIM, DIM, 1),  # 3-D strides
-      block_shape=(BLOCK_M, head, DIM // 2),  # load all heads at once
-      order=(2, 1, 0),               # innermost dim DIM is contiguous
-  ))
-  # ... rotation compute (3D broadcast) ...
 
-  # ── flatten heads onto the Grid: use inter-core parallelism (KV Cache) ──
-  # Before: heads processed serially inside the kernel
-  grid = (num_chunks,)
-  for h in range(num_kv_heads):  # serial inside the kernel
-      process(h)
+  @triton.jit
+  def rotate_heads(x, out, n_tokens, HEADS: tl.constexpr, DIM: tl.constexpr,
+                   BLOCK: tl.constexpr, TILE_HEADS: tl.constexpr):
+      pid = tl.program_id(0)
+      row = (pid // (HEADS // TILE_HEADS)) * BLOCK
+      head = (pid % (HEADS // TILE_HEADS)) * TILE_HEADS
+      x_lo = tl.make_block_ptr(
+          base=x, shape=(n_tokens, HEADS, DIM), strides=(HEADS * DIM, DIM, 1),
+          offsets=(row, head, 0), block_shape=(BLOCK, TILE_HEADS, DIM // 2), order=(2, 1, 0),
+      )
+      y_lo = tl.make_block_ptr(
+          base=out, shape=(n_tokens, HEADS, DIM), strides=(HEADS * DIM, DIM, 1),
+          offsets=(row, head, 0), block_shape=(BLOCK, TILE_HEADS, DIM // 2), order=(2, 1, 0),
+      )
+      left = tl.load(x_lo, boundary_check=(0,), padding_option="zero")
+      right = tl.load(tl.advance(x_lo, (0, 0, DIM // 2)), boundary_check=(0,), padding_option="zero")
+      tl.store(y_lo, -right, boundary_check=(0,))
+      tl.store(tl.advance(y_lo, (0, 0, DIM // 2)), left, boundary_check=(0,))
 
-  # After: Grid dimension expanded, each core handles a different head in parallel
-  grid = (num_chunks * num_kv_heads,)
-  h = pid % num_kv_heads  # derive the head index from pid
-  process(h)
+
+  tokens, heads, dim, block = 35, 4, 64, 16
+  x = torch.randn((tokens, heads, dim), device="npu", dtype=torch.float32)
+  expected = torch.cat((-x[..., dim // 2:], x[..., :dim // 2]), dim=-1)
+  for tile_heads in (heads, 1):
+      out = torch.empty_like(x)
+      grid = (triton.cdiv(tokens, block) * (heads // tile_heads),)
+      rotate_heads[grid](x, out, tokens, heads, dim, block, tile_heads)
+      torch.testing.assert_close(out, expected)
+      print(f"TILE_HEADS={tile_heads}: OK")
   ```
 
   - **案例**：FA v8 bwd\_preprocess — 3D block\_ptr 融合所有head的归约
@@ -1213,7 +1249,7 @@
   - **案例**：GroupRMSNorm — `_group_rmsnorm_interleaved_kernel`
   - **案例**：Conv1D — 4次trans → 全程布局一致
 
-### 第9章Mask计算优化：最小化边界处理开销
+### 第9章 Mask计算优化：最小化边界处理开销
 
 > **核心理念**：Mask操作是纯开销——不产生有用的计算结果，只为保证边界正确性。Mask优化的目标是系统性地消除不必要的mask计算，将必要的mask开销降到最低。
 >
@@ -1332,21 +1368,27 @@
   - **方案**：用编译期常量（`tl.constexpr`）控制是否生成mask代码——将"是否对齐"的判断从运行时提升到编译时，编译器在编译期直接消除整段死代码
 
   ```python
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+  from triton.language.extra.cann import libdevice
+
   # ── Before: always generates the mask (even when columns are aligned) ──
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols, ...,
+  def gelu_masked(x_ptr, y_ptr, n_cols,
                       BLOCK_SIZE: tl.constexpr):
       pid = tl.program_id(0)
       offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
       # always generates the mask, even when n_cols % BLOCK_SIZE == 0 (mask is always True)
       mask = (offs < n_cols)
       x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-      y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+      y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
       tl.store(y_ptr + offs, y, mask=mask)
 
   # ── After: constexpr controls it, mask eliminated at compile time ──
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols, ...,
+  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols,
                       BLOCK_SIZE: tl.constexpr,
                       COL_ALIGNED: tl.constexpr):  # compile-time constant
       pid = tl.program_id(0)
@@ -1355,17 +1397,27 @@
           # generate mask code only when unaligned (decided at compile time)
           mask = (offs < n_cols)
           x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-          y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+          y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
           tl.store(y_ptr + offs, y, mask=mask)
       else:
-          # no mask when aligned (the compiler removes the if-not branch)
+          # no mask when aligned (the compiler removes the masked branch)
           x = tl.load(x_ptr + offs)  # no mask
-          y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+          y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
           tl.store(y_ptr + offs, y)  # no mask
 
-  # Call site: COL_ALIGNED passed in at compile time
-  COL_ALIGNED = (n_cols % BLOCK_SIZE == 0)  # computed at compile time
-  gelu_fwd_kernel[grid](x, y, n_cols, COL_ALIGNED=COL_ALIGNED, ...)
+  # Check both the always-masked and conditionally masked kernels against the reference for each shape.
+  for n_cols in (240, 256):
+      block = 128
+      x = torch.linspace(-4, 4, n_cols, dtype=torch.float32)
+      expected = torch.nn.functional.gelu(x, approximate="tanh")
+      x = x.to("npu")
+      grid = (triton.cdiv(n_cols, block),)
+      y_masked = torch.full_like(x, float("nan"))
+      y = torch.full_like(x, float("nan"))
+      gelu_masked[grid](x, y_masked, n_cols, BLOCK_SIZE=block)
+      gelu_fwd_kernel[grid](x, y, n_cols, BLOCK_SIZE=block, COL_ALIGNED=n_cols % block == 0)
+      for actual in (y_masked, y):
+          torch.testing.assert_close(actual.cpu(), expected, atol=1e-5, rtol=1e-5)
   ```
 
   - **案例**：GELU — `COL_ALIGNED` constexpr消除mask
@@ -1381,7 +1433,7 @@
 >
 > **（3）`%`** **取模的标量退化。** NPU上 `%` 取模运算通过标量ALU执行，导致向量运算退化为逐元素标量计算——地址不连续，DMA引擎无法发起连续搬运，性能可能下降 **5-10倍**。应尽量用mask替代取模：mask是向量化的比较操作（保持连续地址），取模是标量运算（破坏连续地址）。
 >
-> **（4）CANN extension切片指令。** CANN extension的 `extract_slice` / `insert_slice` 直接映射NPU DMA切片指令，无通用版本的范围检查开销——通用Triton的slice操作在运行时检查offset和shape是否越界（占用Vector周期），CANN扩展版本跳过检查直接发起DMA切片。
+> **（4）CANN 扩展切片。** `extension.insert_slice` 和 `extension.extract_slice` 可按各维的偏移、大小和步长拼接或提取 tile。第 10.2 节用它们聚合 K 页并拆分输出。
 
 - 10.1预计算缓存：从运行时计算到直接加载
   - **问题**：kernel内的 sin/cos 等超越函数计算、每次forward的权重转置都是昂贵的重复计算。以RoPE为例：每个program在kernel内计算 `freqs = pos * inv_freq; sin = tl.sin(freqs); cos = tl.cos(freqs)`，`tl.sin`/`tl.cos` 是昂贵的超越函数（多条Vector指令），且每次forward都重复计算相同的 sin/cos 值
@@ -1433,46 +1485,50 @@
 
   - **案例**：RoPE — sin/cos 预计算缓存
   - **案例**：GEMM — `_bt_cache` 消除重复转置
-- 10.2数据聚合与CANN切片：提升Cube利用率与切片效率
-  - **问题一**：小page场景下（PagedAttention的 page\_size 较小，如 16/32），逐页matmul的Cube利用率低——每个page独立做 `tl.dot(q, k_page)`，Cube单元的矩阵乘规模太小（M=BLOCK\_M, N=page\_size），Cube利用率不足
-  - **方案一（L1 Cache聚合）**：多个页用 `insert_slice` 聚合为单个大tile后再做matmul——PAGE\_AGG\_NUM 个page聚合为 `(PAGE_AGG_NUM * BLOCK_N, D)` 的大矩阵，Cube一次处理大矩阵，利用率大幅提升
-  - **问题二**：通用Triton的slice操作有范围检查开销——`tl.extract_slice` 在运行时检查offset和shape是否越界，占用Vector周期
-  - **方案二（CANN extension）**：用CANN扩展版本替代通用slice，直接映射DMA切片指令，跳过范围检查
+- 10.2 数据聚合与 CANN 切片：合并多个小页的矩阵乘
+  - PagedAttention 按页表寻找物理 K 页。把多个小页按逻辑顺序插入同一个二维 tile，可以将多次小矩阵乘合为一次 `tl.dot`。
+  - CANN 扩展 `insert_slice(ful, sub, offsets, sizes, strides)` 返回更新后的张量，`extract_slice(ful, offsets, sizes, strides)` 返回切片。下面以 `(行, 列)` 指定每个切片的起点、形状和步长，切片范围须落在张量内。
+  - 下面计算注意力分数 `Q @ K.T`。`GROUP=1` 每次处理一页，`GROUP=2` 每次处理两页。示例在 Ascend910B4 上使用 FP16 输入和 FP32 输出，要求页数能被 `GROUP` 整除。页表特意打乱了物理页顺序，可以用 PyTorch 对照检查聚合后的列顺序。
 
   ```python
-  # ── L1 cache aggregation (FA/SWA page aggregation) ──
-  # Before: per-page loads + small matmuls, low Cube utilization
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+  from triton.language.extra.cann import extension
+
+
   @triton.jit
-  def fa_kernel(q_ptr, k_ptr, ...):
-      for kv_block in range(num_kv_blocks):
-          k = tl.load(k_ptr + kv_block * page_stride)  # single-page load
-          qk = tl.dot(q, tl.trans(k))  # small matmul, low Cube utilization
-          # ... softmax ...
+  def page_scores(q_ptr, k_ptr, page_ids, out, TOTAL: tl.constexpr, M: tl.constexpr,
+                  D: tl.constexpr, PAGE: tl.constexpr, GROUP: tl.constexpr):
+      first_page = tl.program_id(0) * GROUP
+      m = tl.arange(0, M)
+      d = tl.arange(0, D)
+      row = tl.arange(0, PAGE)
+      q = tl.load(q_ptr + m[:, None] * D + d[None, :])
+      keys = tl.full((GROUP * PAGE, D), 0, tl.float16)
+      for i in tl.static_range(GROUP):
+          physical_page = tl.load(page_ids + first_page + i)
+          k_tile = tl.load(k_ptr + (physical_page * PAGE + row[:, None]) * D + d[None, :])
+          keys = extension.insert_slice(keys, k_tile, (i * PAGE, 0), (PAGE, D), (1, 1))
+      scores = tl.dot(q, tl.trans(keys))
+      for i in tl.static_range(GROUP):
+          scores_i = extension.extract_slice(scores, (0, i * PAGE), (M, PAGE), (1, 1))
+          col = (first_page + i) * PAGE + row
+          tl.store(out + m[:, None] * TOTAL + col[None, :], scores_i)
 
-  # After: aggregate into a large tile + big matmul, high Cube utilization
-  @triton.jit
-  def fa_kernel(q_ptr, k_ptr, ..., PAGE_AGG_NUM: tl.constexpr):
-      PAGE_AGG = PAGE_AGG_NUM  # number of aggregated pages
-      for kv_block in range(0, num_kv_blocks, PAGE_AGG):
-          # pre-allocate the large tile
-          k = tl.zeros((PAGE_AGG * BLOCK_N, D), dtype=tl.float16)
-          for i in range(PAGE_AGG):
-              # load one page and insert it at the right place in the large tile
-              k_slice = tl.load(k_ptr + (kv_block + i) * page_stride)
-              k = insert_slice(k, k_slice, offset=i * BLOCK_N, axis=0)
-          # big matmul, high Cube utilization
-          qk = tl.dot(q, tl.trans(k))  # matrix size grows by PAGE_AGG×
-          # ... softmax ...
 
-  # ── CANN extension slice（RoPE / Conv1D / GroupGEMM / VisionRoPE）──
-  # Before: generic version (runtime range checks)
-  slice_result = tl.extract_slice(tensor, offsets, shape, strides)
-  # runtime check whether offsets + shape go out of bounds (Vector overhead)
-
-  # After: CANN extension (maps directly to a DMA instruction, skipping the checks)
-  import triton.language.extra.cann.extension as extension
-  slice_result = extension.extract_slice(tensor, offsets, shape, strides)
-  # issues a DMA slice instruction directly, zero range-check overhead
+  m, d, page, n_pages = 16, 32, 16, 4
+  q = torch.randint(-2, 3, (m, d)).half()
+  k = torch.randint(-2, 3, (n_pages, page, d)).half()
+  ids = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+  expected = q.float() @ k[ids.long()].reshape(n_pages * page, d).float().T
+  q_npu, k_npu, ids_npu = q.npu(), k.npu(), ids.npu()
+  for group in (1, 2):
+      out = torch.empty((m, n_pages * page), device="npu", dtype=torch.float32)
+      page_scores[(n_pages // group,)](q_npu, k_npu, ids_npu, out, n_pages * page, m, d, page, group)
+      torch.testing.assert_close(out.cpu(), expected)
+      print(f"GROUP={group}: OK")
   ```
 
   - **案例**：FA/SWA prefill — 小page聚合提升Cube利用率
@@ -1770,18 +1826,34 @@
   - **收益**：两次256字节的写变成一次512字节的写，搬运次数减半、单次更长，GM写带宽利用率更高
   - **约束**：只处理函数最外层store（循环或分支内的不处理）；store不能带掩码或 boundary\_check，且须能静态证明按行主序连续排列；基地址必须是同一SSA值（纯语法比较，不做别名推断）；元素类型、cache/evict 修饰及其他属性须完全一致；至少两段，段间不重叠且首尾严格相接；合并后总字节数不超过UB预算；被推迟的store与中间夹着的其他访存必须能证明不冲突；不支持i1和不足一字节的类型；偏移量须在i32范围内；simt\_only 下关闭
 - 11.5.4 MergeConcatLoadBuffer：concat缓冲合并
-  - **触发模式**：在降级到memref之后生效。带掩码的load降级后会变成"分配整块缓冲 → 用填充值填满 → 把有效部分拷入"，若紧接着做tl.cat拼接，就会出现两块缓冲各写一半
-  - **DSL写法（触发示例）**：两个带掩码load后紧跟tl.cat拼接
+  - **触发模式**：带掩码的 load 有时会降级成整块缓冲的分配、填充和局部拷贝。若后续 `extract_slice` 和 `insert_slice` 把两块缓冲拼在一起，编译器可以尝试合并缓冲。是否命中取决于降级后的 IR。
+  - **DSL 示例**：把两段各 64 个元素的一维输入分别加载前 37 个值，其余位置填 `-1`。当前 `tl.cat` 要求 `can_reorder=True`，允许改变元素顺序；因此这里比较排序后的全部 128 个值，包含重复的填充值。
 
   ```python
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+
+
   @triton.jit
-  def kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
-      offs = tl.arange(0, BLOCK)
-      mask = offs < n
-      a = tl.load(x_ptr + offs, mask=mask, other=0.0)     # masked load
-      b = tl.load(x_ptr + BLOCK + offs, mask=mask, other=0.0)
-      c = tl.cat(a, b)                  # concat → after lowering, two buffers each get half the data
-      tl.store(y_ptr + tl.arange(0, 2 * BLOCK), c)
+  def cat_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+      i = tl.arange(0, BLOCK)
+      left = tl.load(x_ptr + i, mask=i < n, other=-1.0)
+      right = tl.load(x_ptr + BLOCK + i, mask=i < n, other=-1.0)
+      values = tl.cat(left, right, can_reorder=True)
+      tl.store(out_ptr + tl.arange(0, 2 * BLOCK), values)
+
+
+  if __name__ == "__main__":
+      block, n = 64, 37
+      x = torch.arange(2 * block, dtype=torch.float32)
+      out = torch.full((2 * block,), float("nan"), device="npu")
+      cat_kernel[(1,)](x.npu(), out, n, BLOCK=block)
+      ref = x.view(2, block).clone()
+      ref[:, n:] = -1
+      torch.testing.assert_close(out.cpu().sort().values, ref.flatten().sort().values)
+      print("PASS")
   ```
 
   - **改写**：把两块缓冲合并为一块；若能证明两次拷贝覆盖了后续全部读取范围，两个填充操作都删除
@@ -1806,8 +1878,8 @@
   %t = bufferization.to_tensor %a
   ```
 
-  - **收益**：UB占用从2块tile降到1块，并省去两次32×512元素的填充与一次切片数据搬移
-  - **约束**：只在 910\_95/950 上启用。910\_9362 的代码生成只保证紧邻 to\_tensor 的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
+  - **收益**：在上图的 IR 中，合并后少用一个 tile 缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的 [MLIR 回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir) 对照哪些拷贝和填充被保留。
+  - **约束**：仅在 Ascend950（910\_95） 上启用。910\_9362 的代码生成只保证紧邻 to\_tensor 的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
 - 11.5.5 StridedAxisCoalescing：跨步轴折回
   - **触发模式**：kernel实现中把本来连续的H轴（如head数）摊到grid上，用 `pid % S` 取出自己负责的head，导致每个program读的数据在内存中每隔S个元素取一个
   - **DSL写法（触发示例）**：H轴摊到grid、`pid % S` 取head，用步长S的一维block pointer读
@@ -1836,7 +1908,7 @@
   ```
 
   - **收益**：改写前16个元素分散在16×4范围内、需16次离散访问；改写后是一整块连续内存一次DMA搬完；program数同时降为 1/4
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的 num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的 scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h 不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的 num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的 scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h 不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
 - 11.5.6 ChunkCoalescing：小块合并
   - **触发模式**：对 `offs = pid * T + arange(T)` 这种标准分块写法，若每个tile太小导致连续字节数不足、DMA效率低，就把H个相邻tile合并到一个program，使单次连续访问至少达到512字节
   - **DSL写法（触发示例）**：`offs = pid * T + arange(T)` 的小tile分块 + 尾部掩码
@@ -1867,7 +1939,7 @@
   ```
 
   - **收益**：单次连续搬运从64字节增至1024字节（64字节远低于DMA高效传输长度，大部分时间消耗在启动开销上），program数降为 1/16
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行；对应grid轴只有一个 program\_id 且不读 num\_programs；pid派生链上不能出现 min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向 device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持 boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)] 且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过 coalesce\_factor 则直接跳过
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行；对应grid轴只有一个 program\_id 且不读 num\_programs；pid派生链上不能出现 min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向 device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持 boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)] 且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过 coalesce\_factor 则直接跳过
 - 11.5.7 StridedLoadStoreRewrite：非2幂跨步改写
   - **触发模式**：硬件跨步DMA引擎只支持2的幂步长，遇到步长3、5、7这类会退化为极慢的逐元素标量访问
   - **DSL写法（触发示例）**：地址步长为非2的幂常量（3、5、7…）
@@ -1893,7 +1965,7 @@
   ```
 
   - **收益**：原本256个元素需靠标量循环逐个取，改写后交由SIMT并行访问单元处理，整个指针算术链一并消失
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load 只支持 1\~3 维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续 CSE/canonicalize 清理（T2L pipeline已安排）
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load 只支持 1\~3 维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续 CSE/canonicalize 清理（T2L pipeline已安排）
 - 11.6程序映射与Grid变换pattern（AutoBlockifyV2）：合并program、提升单program吞吐
   - **共同目标**：把多个独立program合并成一个，用单program内的向量化/张量化计算换掉重复的标量地址计算——program数减少、Vector单次处理数据量增大、UB利用率提升，本质是"以program数换单program吞吐"。11.6.1–11.6.3均不受rule-mask控制；11.6.4默认关闭（opt-in）
 - 11.6.1 IndependentAxisTensorize：独立轴张量化（IAT）
@@ -2042,20 +2114,61 @@
   - **CV收益**：矩阵乘M维从16撑到128，填满Cube单元（M维过小会严重浪费算力）；K/V 从GM读取8次降为1次
   - **CV约束**：只支持Ascend950；只能有一个基本块和一个public入口；必须恰好有1个axis0 program\_id、1个下界为0的顶层scf.for、1个顶层store，且至少1个矩阵乘；矩阵乘必须是二维 f16/bf16，且A随行变化、B不随行变化；不支持tt.reduce、循环内依赖行的load、volatile load、用于变长/间接索引的标量load；循环上界依赖pid时必须能证明单调递增；循环体内含不可推测执行的算子（如可能除零的整数除法）时拒绝；R的选取是保守经验策略，非实测最优值
 - 11.6.4 QueryRowBatching：块稀疏attention的行合并
-  - **触发模式**：NSA一类块稀疏attention——每个program一行query，循环按该行的块表跳块：每轮读一个标量块号，`scf.if` 判它是否被选中，中了才载入 `[K,BS]`/`[BS,V]` 做QK dot + online softmax。K/V 的token地址字面依赖数据，既过不了结构化地址分析，也无法证明可跨行共享，Cube的M轴只跑1行query。改写分两步：`SelectedBlockScan`（扫描）先把循环改成按token顺序的扫描，`QueryRowBatching`（行合并）再把R行query并进一个program；扫描只在这份沙箱里的行提升被接受时才提交，否则整次丢弃、IR逐字节不变
-  - **DSL写法（触发示例）**：块表 + 块级 `if` 的稀疏attention循环（`_exp` 是fp32的exp辅助；bwd dQ是同一形态，carried state换成1个加法累加器）
+  - **触发模式**：在 NSA 一类块稀疏 attention 中，每个 program 负责一个 query 位置，按该行的块表访问 K/V。每轮先读一个标量块号，满足块级条件才载入 K/V、做 QK dot 并更新 online softmax。K/V 的地址依赖块表数据，编译器难以证明各行可以共享这些访问。`SelectedBlockScan` 先把循环改为按 token 顺序扫描，`QueryRowBatching` 再尝试把 R 个 query 位置并入一个 program。只有行合并也成功时才提交扫描改写。
+  - **DSL 示例**：每个 program 处理一个位置的 16 个 query head，共享一组 K/V。块表中的 `-1` 为空槽；每行都选中块 0，以保证因果掩码内至少有一个有效 token。输入 Q 已按 `1/sqrt(d)` 预缩放，因此 kernel 和 PyTorch 参考实现都直接用 Q 与 K 的内积计算分数。参考实现对选中的 token 计算 softmax，再核对前向结果。
 
   ```python
-  for i in range(NS):
-      i_s = tl.load(block_indices + i).to(tl.int32) * BS          # read one scalar block id per iteration
-      if i_s <= Q_OFFSET + i_t and i_s >= 0:                     # only process selected blocks
-          b_k = tl.load(tl.make_block_ptr(k, (K, TK), (1, H * K), (0, i_s), (BK, BS), (0, 1)), boundary_check=(0, 1))
-          b_v = tl.load(tl.make_block_ptr(v, (TK, V), (H * V, 1), (i_s, i_v * BV), (BS, BV), (1, 0)), boundary_check=(0, 1))
-          b_s = tl.where((Q_OFFSET + i_t >= i_s + tl.arange(0, BS))[None, :], tl.dot(b_q, b_k), float("-inf"))
-          b_m, b_mp = tl.maximum(b_m, tl.max(b_s, 1)), b_m          # online softmax
-          b_r = _exp(b_mp - b_m); b_p = _exp(b_s - b_m[:, None])
-          b_acc = b_acc * b_r + tl.sum(b_p, 1)
-          b_o = b_o * b_r[:, None] + tl.dot(b_p.to(b_q.dtype), b_v)
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+
+
+  @triton.jit
+  def sparse_attention(q, k, v, table, out, n, S: tl.constexpr, B: tl.constexpr,
+                       H: tl.constexpr, D: tl.constexpr):
+      row = tl.program_id(0)
+      hd = tl.arange(0, H)[:, None] * D + tl.arange(0, D)[None, :]
+      query = tl.load(q + row * H * D + hd)
+      maximum = tl.full((H,), -float("inf"), tl.float32)
+      denom = tl.full((H,), 0, tl.float32)
+      acc = tl.full((H, D), 0, tl.float32)
+      for slot in range(S):
+          start = tl.load(table + row * S + slot).to(tl.int32) * B
+          if (start <= row) & (start >= 0):
+              kp = tl.make_block_ptr(k, (D, n), (1, D), (0, start), (D, B), (0, 1))
+              vp = tl.make_block_ptr(v, (n, D), (D, 1), (start, 0), (B, D), (1, 0))
+              keys = tl.load(kp, boundary_check=(0, 1), padding_option="zero")
+              vals = tl.load(vp, boundary_check=(0, 1), padding_option="zero")
+              scores = tl.where((start + tl.arange(0, B) <= row)[None, :],
+                                tl.dot(query, keys), -float("inf"))
+              new_max = tl.maximum(maximum, tl.max(scores, 1))
+              rescale = tl.exp(maximum - new_max)
+              p = tl.exp(scores - new_max[:, None])
+              denom = denom * rescale + tl.sum(p, 1)
+              acc = acc * rescale[:, None] + tl.dot(p.to(query.dtype), vals)
+              maximum = new_max
+      tl.store(out + row * H * D + hd, acc / denom[:, None])
+
+
+  if __name__ == "__main__":
+      torch.manual_seed(0)
+      n, h, d, b = 33, 16, 16, 16
+      q = torch.randn(n, h, d, dtype=torch.float16) * (d ** -0.5)
+      k = torch.randn(n, d, dtype=torch.float16)
+      v = torch.randn_like(k)
+      table = torch.tensor([[0, 2, -1], [1, 0, -1]]).repeat((n + 1) // 2, 1)[:n]
+      out = torch.full_like(q, float("nan"), device="npu")
+      sparse_attention[(n,)](q.npu(), k.npu(), v.npu(), table.npu(), out, n,
+                             S=table.shape[1], B=b, H=h, D=d)
+      tokens = torch.arange(n)
+      rows = []
+      for row in range(n):
+          keep = torch.isin(tokens // b, table[row]) & (tokens <= row)
+          scores = q[row].float() @ k[keep].float().T
+          rows.append(torch.softmax(scores, dim=1) @ v[keep].float())
+      torch.testing.assert_close(out.cpu().float(), torch.stack(rows), atol=2e-3, rtol=2e-3)
+      print("PASS")
   ```
 
   - **改写（扫描）**：整表在循环外一次向量读入；循环内无条件载入宽 `BN = max(64, BS)` 的tile，"该块是否被选中"变成每token权重，`scf.if` 折成零权重，K/V 地址于是只依赖循环变量
@@ -2083,7 +2196,7 @@
   }
   ```
 
-  - **改写（行提升）**：R行query合进一个program，循环携带值压平成 `[R*M, N]`，dot的M轴从1行/块抬到R行/块；启动契约把网格换成 `ceil_div(grid, R)`，kernel用隐藏参数还原真实行数
+  - **改写（行提升）**：一个 program 处理 R 个 query 位置，每个位置有 M 个 query head，循环携带的矩阵从 `[M, N]` 扩展为 `[R*M, N]`。启动时沿该轴使用 `ceil_div(grid, R)` 个 program，kernel 通过隐藏参数获取原始网格大小。
 
   ```ttir
   module attributes { hacc.program_grid_transforms = {
@@ -2094,7 +2207,7 @@
           %__hacc_original_grid_x: i32, %__hacc_original_grid_y: i32)
   ```
 
-  - **收益**：program数降为 1/R；一个 K/V tile由R行共享，dot的M轴从1行撑到R行，Cube不再空转；每program的寻址与启动开销摊薄到R行
+  - **收益与验证**：成功合并时，沿该轴启动的 program 数从 `grid` 变为 `ceil_div(grid, R)`，同一个 K/V tile 可供多行使用，dot 的 M 维也随之增大。扫描可能读入块表未选中的 tile，实际耗时取决于稀疏度、行间复用和硬件。上面的数值校验验证前向公式；要验证联合改写，可查看 [MLIR 回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/nsa_selected_block_scan.mlir) 的 `RUN` 行。在 Ascend950 目标上同时启用两条规则（`rule-mask=196608`）后，正例的 IR 带有 `hacc.program_grid_transforms`，两次 dot 的 M 维增大；只开启其中一条时保持原 IR。两条规则默认关闭。
   - **约束**：单 `scf.for`、单axis-0 `program_id`；K/V load直供 `tt.make_tensor_ptr`（fwd）或 `tt.addptr` + 显式掩码（bwd，仅加法形态）；carried state只认两种——online softmax（`o/m/l`，`-inf` 中性元）与纯加法（1个累加器，0中性元，`BN = BS`）；`BS` 须为2的幂、表长 `S <= 4096`，表宽取 `TW = next_pow2(S)` 并把补齐槽位钳到 `S-1`；行相关 `scf.if`、循环内带掩码store、循环内多一个张量load、`grid` 不可证单调的循环上界一律拒绝；varlen能匹配但联合门不提交（无法证明一个tile内的R行同属一条序列）；R由 L0A/L0C/单值/网格规模与UB峰值预算选出，`R < 2` 不提升，预算不过只发 `warning: selected-block-scan: ... declining` 并放弃改写
 - 11.7确认图优化pass是否命中
   - **IR检索**：在生成的IR中搜索特征标记——`hivm.multi_buffer` + `arith.select` 槽位结构（多缓冲）、`convert_layout`（布局转换）、`annotation.mark {break_vf}`（VF断点）、fixpipe（NZ2ND）——缺失说明对应模式未命中
@@ -2103,7 +2216,7 @@
     | 开关                            | 作用                                           | 默认           |
     | ----------------------------- | -------------------------------------------- | ------------ |
     | `--enable-auto-multi-buffer`  | 自动多缓冲总开关                                     | true         |
-    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op / all-op） | max-parallel |
+    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op` 当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
     | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（950默认2，A3/A2 默认4）      | 随硬件          |
 
 - 11.8干预手段

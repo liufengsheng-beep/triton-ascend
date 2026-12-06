@@ -1,7 +1,5 @@
 # Triton Ascend Autotune Guide
 
-## Positioning
-
 This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.autotune`. It focuses on the recommended Triton Ascend usage:
 
 - the recommended autotune usage on Triton Ascend;
@@ -302,7 +300,7 @@ In the standard community style, users enumerate all candidate configurations ma
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -331,7 +329,7 @@ In Triton Ascend, if you still want to use manual enumeration, you can also put 
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -349,7 +347,7 @@ If you want tiling parameters to continue being generated automatically through 
     },
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 
 
@@ -368,8 +366,8 @@ This means:
 | autotune                | tutorials |
 |-------------------------|----|
 | Vector Add autotune     |[01-vector-add.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/01-vector-add.py)|
-| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
-| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
+| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
+| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
 
 ## Summary
 

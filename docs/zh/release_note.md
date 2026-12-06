@@ -13,9 +13,9 @@ Triton Ascend版本提供了一个稳定的代码基础快照，封装成可以�
 | 3.2.2.post2 | 2026年9月30日  | 2026年10月15日 | 补丁版本 |
 | 3.2.2       | 2026年7月15日  | 2026年7月31日  | 正式版本 |
 | 3.2.1       | 2026年4月15日  | 2026年5月6日   | 正式版本 |
-| 3.2.0       | 2025年12月08日 | 2026年1月     | 正式版本 |
+| 3.2.0       | 2025年12月8日 | 2026年1月22日 | 正式版本 |
 
-注：3.2.0版本在[gitcode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases) 上归档，3.2.1版本及以上均已迁移至[github](https://github.com/triton-lang/triton-ascend/releases)。
+注：3.2.0版本在[gitcode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases) 上归档，3.2.1版本及以上均已迁移至[GitHub](https://github.com/triton-lang/triton-ascend/releases)。
 
 ## 版本发布策略
 
@@ -31,7 +31,7 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
 ### 分支策略
 
 - `main` 分支为最新开发分支，跟踪最新上游Triton版本
-- 每个发布版本创建对应的发布开发分支（如 `release/3.2.x`），与社区发布具有相同的commit id
+- 每个发布版本创建对应的发布开发分支（如 `release/3.2.x`），与社区发布具有相同的commit ID
 - 功能开发应在fork仓库中进行，通过 `PR` 合入Triton Ascend仓库
 
 ### 维护分支与生命周期
@@ -44,11 +44,11 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
 
 | 分支                    | 状态     | Triton版本 | Triton Ascend发布                         | 维护截止 |
 |-----------------------| -------- |-----------|------------------------------------------| -------- |
-| `main`                | `活跃`   | `3.6.0`   | /                                        | /        |
-| `release/3.6.0`       | `活跃`   | `3.6.0`   | `3.6.0.post2`、`3.6.0`                    | /        |
-| `release/3.2.2`       | `维护`   | `3.2.0`   | `3.2.2.post2`、`3.2.2`                    | /        |
-| `release/3.2.1`       | `维护`   | `3.2.0`   | `3.2.1`                                  | /        |
-| `release/3.2.x`       | `维护`   | `3.2.0`   | `3.2.0rc2`、`3.2.0rc3`、`3.2.0rc4`、`3.2.0` | /        |
+| `main`                | 活跃     | `3.6.0`   | /                                        | /        |
+| `release/3.6.0`       | 活跃     | `3.6.0`   | `3.6.0.post2`、`3.6.0`                    | /        |
+| `release/3.2.2`       | 维护     | `3.2.0`   | `3.2.2.post2`、`3.2.2`                    | /        |
+| `release/3.2.1`       | 维护     | `3.2.0`   | `3.2.1`                                  | /        |
+| `release/3.2.x`       | 维护     | `3.2.0`   | `3.2.0rc2`、`3.2.0rc3`、`3.2.0rc4`、`3.2.0` | /        |
 
 ## 发布周期
 
@@ -60,10 +60,10 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
 
 ## 版本推荐配套
 
-| Triton Ascend |  PyTorch | TorchNPU安装包     | CANN    | SHMEM  | LLVM commit hash | Python              | LLVM补丁 |
+| Triton Ascend |  PyTorch | torch_npu 安装包     | CANN    | SHMEM  | LLVM commit hash | Python              | LLVM补丁 |
 |---------------|---------|-----------------|---------|--------|------------------|---------------------|-----------|
 | `main`        | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.9-3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
-| `3.6.0`       | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10~3.13`             | - |
+| `3.6.0`       | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`             | - |
 | `3.2.2.post2` | `2.7.1`  | `2.7.1.post11` | `9.2.0` | `v1.7.0` | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
 | `3.2.2`       | `2.7.1` | `2.7.1.post8`   | `9.1.0` | -      | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
 | `3.2.1`       | `2.7.1` | `2.7.1.post8`   | `9.0.0` | -      | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
@@ -73,13 +73,13 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
 
 > 本节表格中“/”表示不可配套，“Y”表示可配套。
 
-**表1** Triton Ascend与TorchNPU安装包版本兼容
+**表1** Triton Ascend与torch_npu 安装包版本兼容
 
 <table class="table">
   <thead>
     <tr>
       <th rowspan="2">Triton Ascend</th>
-      <th colspan="8" style="text-align:left">TorchNPU安装包版本</th>
+      <th colspan="6" style="text-align:left">torch_npu 安装包版本</th>
     </tr>
     <tr>
       <td>2.6.0</td>

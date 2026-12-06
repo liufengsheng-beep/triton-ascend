@@ -1,38 +1,38 @@
-# Triton编译框架 Triton-Ascend
+# Triton编译框架 Triton Ascend
 
 > [English](./OVERVIEW.md) | [中文]
 
 ## 快速参考
 
-- Triton-Ascend 由[triton-ascend 代码仓](https://github.com/triton-lang/triton-ascend/)维护
+- Triton Ascend 由[Triton Ascend 代码仓](https://github.com/triton-lang/triton-ascend/)维护
 - 从哪里获取帮助
-    - [triton-Ascend 代码仓](https://github.com/triton-lang/triton-ascend/)
-    - [Triton-Ascend 资料站](https://triton-ascend.readthedocs.io/zh-cn/latest/index.html)
+    - [Triton Ascend 代码仓](https://github.com/triton-lang/triton-ascend/)
+    - [Triton Ascend 资料站](https://triton-ascend.readthedocs.io/zh-cn/latest/index.html)
     - [问题反馈](https://github.com/triton-lang/triton-ascend/issues)
 
 ---
 
-# Triton-Ascend
+# Triton Ascend
 
-Triton-Ascend是面向昇腾平台构建的Triton编译框架，旨在让Triton代码能够在昇腾硬件上高效运行。详见[Triton-Ascend](https://github.com/triton-lang/triton-ascend/blob/main/README_zh.md)。
+Triton Ascend是面向昇腾平台构建的Triton编译框架，旨在让Triton代码能够在昇腾硬件上高效运行。详见[Triton Ascend](https://github.com/triton-lang/triton-ascend/blob/main/README_zh.md)。
 
 # 支持的Tags及Dockerfile链接
 
 ## Tag 规范
 
 Tag遵循以下格式：<br/>
-`{triton-ascend版本}-{CANN版本}-{torch_npu版本}-{适用产品}-<操作系统>-<python版本>`
+`{Triton Ascend版本}-{CANN版本}-{torch_npu版本}-{适用产品}-<操作系统>-<python版本>`
 
 | 字段              | 示例值                        |
 |-----------------|----------------------------|
-| triton-ascend版本 | 3.2.2                      |
+| Triton Ascend版本 | 3.2.2                      |
 | CANN版本          | cann9.0.0, cann9.1.0       |
 | torch_npu版本     | torch_npu2.7.1.post8       |
 | 适用产品            | 910b、a3、950                |
 | 操作系统            | ubuntu24.04、openeuler24.03 |
 | python版本        | py3.11                     |
 
-## Triton-Ascend 镜像
+## Triton Ascend 镜像
 
 ### Release 3.6.0
 
@@ -40,7 +40,7 @@ Tag遵循以下格式：<br/>
 
 | 组件              | 版本           |
 |-----------------|--------------|
-| Triton-Ascend   | 3.6.0        |
+| Triton Ascend   | 3.6.0        |
 | CANN            | 9.2.0        |
 | Torch-NPU       | 2.10.0.post7 |
 
@@ -64,7 +64,7 @@ Tag遵循以下格式：<br/>
 
 | 组件              | 版本          |
 |-----------------|-------------|
-| Triton-Ascend   | 3.2.2       |
+| Triton Ascend   | 3.2.2       |
 | CANN            | 9.1.0       |
 | Torch-NPU       | 2.7.1.post8 |
 
@@ -88,7 +88,7 @@ Tag遵循以下格式：<br/>
 
 | 组件              | 版本          |
 |-----------------|-------------|
-| Triton-Ascend   | 3.2.1       |
+| Triton Ascend   | 3.2.1       |
 | CANN            | 9.0.0       |
 | Torch-NPU       | 2.7.1.post4 |
 
@@ -111,17 +111,10 @@ Tag遵循以下格式：<br/>
 ## 运行Triton-Ascend容器
 
 ```bash
-# 假设您的NPU设备型号是A3,且设备安装在/dev/davinci1上，并且您的NPU驱动程序安装在/usr/local/Ascend上：
+# 假设您的NPU设备型号是A3,且设备安装在/dev/davinci0上，并且您的NPU驱动程序安装在/usr/local/Ascend上：
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \

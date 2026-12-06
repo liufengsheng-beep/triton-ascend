@@ -1,7 +1,5 @@
 # Warmup User Guide
 
-## Overview
-
 `kernel.warmup(*args, grid=...)` compiles a kernel without executing it. The compiled artifact is written to the Triton cache, so a later real launch can load it directly. This makes warmup a good fit for paying the compilation cost at service startup or in CI.
 
 Recommended for the following scenarios:
@@ -23,6 +21,7 @@ import triton.language as tl
 
 @triton.jit
 def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    # Program pid adds BLOCK_SIZE elements; mask off any lanes beyond n_elements.
     pid = tl.program_id(axis=0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -54,7 +53,7 @@ There are two points to note when calling it:
 
 ### Scenario 2: Passing real tensors
 
-A placeholder is treated as an ordinary tensor with a 16-byte-aligned pointer. If real inputs are slices or offset views with potentially misaligned pointers, pass real tensors so specialization matches the real launch:
+A placeholder is treated as an ordinary tensor with a 16-byte-aligned pointer. If real inputs are slices or offset views with potentially misaligned pointers, pass real tensors so the compiler specializes for the same argument types and pointer alignment as the real launch:
 
 ```python
 x = torch.randn(n, device="npu", dtype=torch.float32)
@@ -83,6 +82,7 @@ configs = [
 @triton.autotune(configs=configs, key=["n_elements"])
 @triton.jit
 def add_kernel_autotune(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    # Program pid adds BLOCK_SIZE elements; mask off any lanes beyond n_elements.
     pid = tl.program_id(axis=0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -108,6 +108,6 @@ Compared with a plain kernel, there are three differences:
 
 ## Notes
 
-- Warmup does not read or write input/output tensors, and it cannot detect runtime problems such as out-of-bounds access, numerical errors, or UB overflow;
+- Warmup does not read or write input/output tensors, and it cannot detect runtime problems such as out-of-bounds access or numerical errors. UB overflow, however, is a compile-time error: warmup performs the full compilation and can therefore surface it early;
 - Warmup's benefit depends on cache hits: the real launch should use the same Triton cache directory (`TRITON_CACHE_DIR`) and compiler options as warmup;
 - Set `TRITON_DEBUG=1` to confirm a cache hit: once the real launch hits the cache, that kernel's compilation logs no longer appear.
