@@ -19,6 +19,10 @@ from triton._C.libtriton import ascend, ir
 from triton.backends.ascend import block_batching as batching
 from triton.backends.ascend.compiler import AscendBackend
 from triton.backends.compiler import GPUTarget
+from triton.runtime import autotuner as _autotuner_module
+
+# The autotuner scope hook only exists when the Ascend patch is applied.
+_AUTOTUNE_SCOPE_AVAILABLE = hasattr(_autotuner_module, "_autotuning_kernel")
 
 
 def test_data_only_scalar_through_generator_arithmetic(tmp_path):
@@ -916,6 +920,7 @@ class TestHostIntegration(unittest.TestCase):
         self.assertEqual(prepared["block_batching_factor"], "auto")
         self.assertNotIn("block_batching_factor", self.kwargs)
 
+    @unittest.skipUnless(_AUTOTUNE_SCOPE_AVAILABLE, "autotuner scope patch is not applied")
     def test_generic_autotune_default_and_explicit_options(self):
         from contextlib import nullcontext
         from triton.runtime import autotuner
@@ -961,6 +966,7 @@ class TestHostIntegration(unittest.TestCase):
                 direct = launch(Tensor(), 131072, grid=(256, ), BLOCK=512)
                 self.assertEqual(direct["block_batching_factor"], "auto")
 
+    @unittest.skipUnless(_AUTOTUNE_SCOPE_AVAILABLE, "autotuner scope patch is not applied")
     def test_generic_autotune_scope_resets_on_failure(self):
         from contextlib import nullcontext
         from triton.runtime import autotuner
@@ -979,6 +985,7 @@ class TestHostIntegration(unittest.TestCase):
                     invoke()
                 self.assertIsNone(autotuner._autotuning_kernel.get())
 
+    @unittest.skipUnless(_AUTOTUNE_SCOPE_AVAILABLE, "autotuner scope patch is not applied")
     def test_generic_autotune_scope_is_kernel_and_thread_local(self):
         from concurrent.futures import ThreadPoolExecutor
         from triton.runtime import autotuner

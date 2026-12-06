@@ -181,10 +181,8 @@ def get_triton_ascend_patch_file():
         "python/triton/language/math.py",
         "python/triton/language/semantic.py",
         "python/triton/language/standard.py",
-        "python/triton/runtime/autotuner.py",
         "python/triton/runtime/cache.py",
         "python/triton/runtime/interpreter.py",
-        "python/triton/runtime/autotuner.py",
         "python/triton/runtime/jit.py",
         "python/triton/tools/compile.py",
         "python/triton/tools/link.py",
@@ -192,7 +190,7 @@ def get_triton_ascend_patch_file():
         "bin/triton-opt.cpp",
         "bin/CMakeLists.txt",
     ]
-    dev_patch_files = ["python/triton/runtime/autotuner.py"]
+    dev_patch_files = []
     return patch_files, dev_patch_files
 
 

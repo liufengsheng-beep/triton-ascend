@@ -22,6 +22,19 @@ def supports_target(arch):
     return isinstance(arch, str) and arch.startswith(('Ascend950', 'Ascend910_95', 'Ascend910_93', 'Ascend910B'))
 
 
+def _is_autotuning(fn):
+    """Report whether the autotuner scoped this launch to ``fn``.
+
+    The scope marker comes from the Ascend patch to ``triton.runtime.autotuner``;
+    builds without that patch keep the ordinary launch policy.
+    """
+    try:
+        from triton.runtime.autotuner import _autotuning_kernel
+    except ImportError:
+        return False
+    return _autotuning_kernel.get() is fn.fn
+
+
 def _is_cv_report(report):
     return report.get("cv_mode") in ("independent_batch_v1", "spatial_concat_v1")
 
@@ -148,8 +161,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         # and an explicit "auto" factor still resolve to the same options.
         return _baseline_options(kwargs), grid, None
 
-    from triton.runtime.autotuner import _autotuning_kernel
-    if "block_batching_factor" not in kwargs and _autotuning_kernel.get() is fn.fn:
+    if "block_batching_factor" not in kwargs and _is_autotuning(fn):
         return baseline()
 
     # Dynamic reuse owns constexpr/tile adaptation and must receive the original
@@ -311,7 +323,6 @@ class _BatchLaunchHandler:
     def bind(self, fn, backend, jit_tail, cache):
         """Bind the Vector threshold once when an automatic launch needs it."""
         from triton import knobs
-        from triton.runtime.autotuner import _autotuning_kernel
         from .reuse.config import enabled
 
         fallback = partial(self.run, fn, backend=backend, jit_tail=jit_tail)
@@ -328,7 +339,7 @@ class _BatchLaunchHandler:
                     and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
                 if max(grid) == 1:
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
-                if (("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
+                if (("block_batching_factor" in kwargs or not _is_autotuning(fn))
                         and _capture_state() is False):
                     # Device properties are resolved once, before preparing the
                     # hot continuation. New tuple grids then need no cache entry.
